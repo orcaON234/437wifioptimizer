@@ -36,8 +36,11 @@ def _install_stub_modules():
         cv2_stub.COLOR_BGR2GRAY = 6
         cv2_stub.INTER_AREA = 3
         cv2_stub.INTER_LINEAR = 1
+        cv2_stub.INTER_CUBIC = 2
         cv2_stub.BORDER_REPLICATE = 1
         cv2_stub.TM_CCOEFF_NORMED = 5
+        cv2_stub.EVENT_LBUTTONDOWN = 1
+        cv2_stub.FONT_HERSHEY_SIMPLEX = 0
         cv2_stub.findHomography = lambda src, dst: (np.eye(3, dtype=np.float32), None)
         cv2_stub.perspectiveTransform = lambda pt, H: pt
         cv2_stub.imread = lambda path, flags=1: np.asarray(Image.open(path).convert("RGB"))[:, :, ::-1].copy()
@@ -51,6 +54,17 @@ def _install_stub_modules():
         cv2_stub.warpAffine = lambda img, M, dsize, flags=0, borderMode=0: np.asarray(
             Image.fromarray(img).resize(dsize)
         )
+        cv2_stub.minAreaRect = lambda pts: ((float(pts[:, 0].mean()), float(pts[:, 1].mean())), (50.0, 50.0), 0.0)
+        cv2_stub.namedWindow = lambda name: None
+        cv2_stub.setMouseCallback = lambda name, cb: None
+        cv2_stub.polylines = lambda *a, **k: None
+        cv2_stub.circle = lambda *a, **k: None
+        cv2_stub.line = lambda *a, **k: None
+        cv2_stub.rectangle = lambda *a, **k: None
+        cv2_stub.putText = lambda *a, **k: None
+        cv2_stub.imshow = lambda *a, **k: None
+        cv2_stub.waitKey = lambda ms=1: 0
+        cv2_stub.destroyAllWindows = lambda: None
         cv2_stub.matchTemplate = lambda img, tpl, method: np.zeros(
             (max(1, img.shape[0] - tpl.shape[0] + 1), max(1, img.shape[1] - tpl.shape[1] + 1)),
             dtype=np.float32,
@@ -90,6 +104,7 @@ from floorplan_mapper import FloorplanMapper  # noqa: E402
 from path_planner import ShortestPathPlanner  # noqa: E402
 from rssi_heatmap import WifiHeatmapOptimizer  # noqa: E402
 import host_main  # noqa: E402
+import test_cv_boundary  # noqa: E402
 from picar_navigator import PiCarNavigator  # noqa: E402
 import picar_main  # noqa: E402
 import rssi_daemon  # noqa: E402
@@ -114,19 +129,25 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
         self.assertFalse(mapper.is_in_boundary(2.0, 3.05))
 
     def test_template_matching_car_recognition(self):
-        mapper = FloorplanMapper(3.0, 2.8, grid_res_m=0.10, match_threshold=0.50)
-        self.assertIsNotNone(mapper.template_gray)
-        self.assertEqual(mapper.template_gray.shape, (370, 550))
-        self.assertTrue(mapper.set_corners_from_pixels([(0, 0), (300, 0), (300, 280), (0, 280)]))
-        self.assertGreater(len(mapper._template_bank), 0)
+        mapper = FloorplanMapper(3.0, 2.8, grid_res_m=0.10, match_threshold=0.50, search_scale=1.0)
+        self.assertEqual(len(mapper._base_views), 4)
+        self.assertEqual(
+            {v[0] for v in mapper._base_views},
+            {"car_right", "car_down", "car_left", "car_up"},
+        )
+        with patch.object(sys.modules["cv2"], "perspectiveTransform", side_effect=lambda pts, H: pts * 200.0):
+            self.assertTrue(mapper.set_corners_from_pixels([(0, 0), (600, 0), (600, 560), (0, 560)]))
+        self.assertEqual(len(mapper._template_bank), 36)  # 4 views * 3 scales * 3 angles
 
-        frame = np.zeros((280, 300, 3), dtype=np.uint8)
+        # High-contrast synthetic textured frame so contrast gate passes cleanly
+        frame = np.zeros((560, 600, 3), dtype=np.uint8)
+        frame[80:260:2, 100:280] = 255
 
         # Below threshold -> returns empty pose
         self.assertEqual(mapper.get_rover_poses(frame), {})
         self.assertIsNone(mapper.last_rover_bbox)
 
-        # High similarity peak at (100, 80) -> detects rover bbox & pose
+        # High similarity peak at (100, 80) -> detects rover bbox, view, & pose
         def fake_match(img, tpl, method):
             res = np.zeros(
                 (max(1, img.shape[0] - tpl.shape[0] + 1), max(1, img.shape[1] - tpl.shape[1] + 1)),
@@ -141,6 +162,52 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
         self.assertIn("pi_car_1", poses)
         self.assertIsNotNone(mapper.last_rover_bbox)
         self.assertAlmostEqual(mapper.last_match_score, 0.85, places=2)
+        self.assertIn(mapper.last_matched_view, {"car_right", "car_down", "car_left", "car_up"})
+
+    def test_green_square_crop_and_cv_boundary_tester(self):
+        # Verify crop_green_square_kernel isolates the green patch from wood background
+        raw = np.full((200, 200, 3), (60, 100, 150), dtype=np.uint8)  # brown BGR
+        raw[50:110, 60:120] = (70, 210, 90)  # green square BGR
+        cropped = test_cv_boundary.crop_green_square_kernel(raw, pad_px=6)
+        self.assertEqual(cropped.shape[:2], (72, 72))
+
+        tester = test_cv_boundary.CvBoundaryTester(
+            room_width_m=3.0,
+            room_height_m=2.8,
+            mode="square",
+        )
+        tester.mapper.search_scale = 1.0
+        self.assertEqual(tester.mapper.template_img.shape, (332, 332, 3))
+        tester.mapper.set_corners_from_pixels([(0, 0), (300, 0), (300, 280), (0, 280)])
+
+        frame = np.zeros((320, 340, 3), dtype=np.uint8)
+        frame[40:300, 40:320] = (70, 210, 90)  # Contrast across valid test regions
+
+        def match_at(x, y):
+            def _fn(img, tpl, method):
+                res = np.zeros(
+                    (max(1, img.shape[0] - tpl.shape[0] + 1), max(1, img.shape[1] - tpl.shape[1] + 1)),
+                    dtype=np.float32,
+                )
+                sx, sy = min(res.shape[1] - 1, x), min(res.shape[0] - 1, y)
+                res[sy, sx] = 0.82
+                return res
+            return _fn
+
+        # Inside [0..3.0] x [0..2.8]
+        with patch.object(sys.modules["cv2"], "matchTemplate", side_effect=match_at(50, 50)):
+            with patch.object(sys.modules["cv2"], "perspectiveTransform", side_effect=lambda pt, H: np.array([[[1.2, 1.1]]], dtype=np.float32)):
+                quit_req, in_bound = tester.process_and_render(frame)
+        self.assertFalse(quit_req)
+        self.assertIs(in_bound, True)
+
+        # Outside boundary
+        tester.mapper.last_rover_px = None
+        with patch.object(sys.modules["cv2"], "matchTemplate", side_effect=match_at(140, 130)):
+            with patch.object(sys.modules["cv2"], "perspectiveTransform", side_effect=lambda pt, H: np.array([[[3.25, 2.95]]], dtype=np.float32)):
+                quit_req, in_bound = tester.process_and_render(frame)
+        self.assertFalse(quit_req)
+        self.assertIs(in_bound, False)
 
     def test_astar_routes_around_obstacle_and_prevents_corner_cutting(self):
         mapper = FloorplanMapper(2.0, 2.0, grid_res_m=0.20)

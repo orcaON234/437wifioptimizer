@@ -389,10 +389,11 @@ class HostOrchestrator:
 
                 if self.mapper.last_rover_bbox is not None:
                     x0, y0, x1, y1 = self.mapper.last_rover_bbox
+                    view_tag = f" {self.mapper.last_matched_view}" if self.mapper.last_matched_view else ""
                     cv2.rectangle(vis, (x0, y0), (x1, y1), (255, 0, 255), 2)
                     cv2.putText(
                         vis,
-                        f"sim={self.mapper.last_match_score:.2f}",
+                        f"sim={self.mapper.last_match_score:.2f}{view_tag}",
                         (x0, max(15, y0 - 6)),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.5,
@@ -401,7 +402,10 @@ class HostOrchestrator:
                     )
                 if self.mapper.last_rover_px is not None:
                     rx, ry = int(self.mapper.last_rover_px[0]), int(self.mapper.last_rover_px[1])
-                    cv2.circle(vis, (rx, ry), 5, (0, 255, 0) if self.in_boundary else (0, 0, 255), -1)
+                    dot_color = (0, 255, 0) if self.in_boundary else (0, 0, 255)
+                    cv2.circle(vis, (rx, ry), 6, dot_color, -1)
+                    cv2.line(vis, (rx - 10, ry), (rx + 10, ry), dot_color, 2)
+                    cv2.line(vis, (rx, ry - 10), (rx, ry + 10), dot_color, 2)
 
                 status = (
                     f"Phase={self.phase} | PiCar={'OK' if self.picar_ws else 'OFF'} | "

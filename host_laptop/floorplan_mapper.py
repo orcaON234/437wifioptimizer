@@ -3,7 +3,16 @@ import cv2
 import numpy as np
 
 
-DEFAULT_TEMPLATE_PATH = Path(__file__).resolve().parent / "car_template.jpg"
+DEFAULT_CAR_TEMPLATES_DIR = Path(__file__).resolve().parent / "car_templates"
+DEFAULT_SINGLE_TEMPLATE_PATH = Path(__file__).resolve().parent / "car_template.jpg"
+
+# Canonical image-space headings (+x = 0, +y = +pi/2) for the 4 oblique views
+VIEW_HEADINGS_RAD = {
+    "car_right": 0.0,
+    "car_down": float(np.pi / 2.0),
+    "car_left": float(np.pi),
+    "car_up": float(-np.pi / 2.0),
+}
 
 
 class FloorplanMapper:
@@ -13,8 +22,11 @@ class FloorplanMapper:
         room_height_m: float,
         grid_res_m: float = 0.10,
         template_path: str | Path | None = None,
+        templates_dir: str | Path | None = None,
         car_length_m: float = 0.24,
-        match_threshold: float = 0.40,
+        match_threshold: float = 0.42,
+        use_color: bool | None = None,
+        search_scale: float = 0.5,
     ):
         self.width_m = room_width_m
         self.height_m = room_height_m
@@ -32,32 +44,74 @@ class FloorplanMapper:
         self.last_rover_px = None
         self.last_rover_bbox = None
         self.last_match_score = 0.0
+        self.last_matched_view = ""
 
         self.car_length_m = car_length_m
         self.match_threshold = match_threshold
-        self.template_gray = None
-        self._template_bank = []  # List of (rotated_gray_tpl, angle_rad)
+        self.search_scale = float(np.clip(search_scale, 0.25, 1.0))
+        # Default: grayscale+contrast-gate for multi-view car, color for single custom template
+        self.use_color = (template_path is not None) if use_color is None else use_color
+        self.template_img = None  # Primary/single template (for compatibility)
+        self._base_views = []     # List of (view_name, img, base_heading_rad, is_multi_view)
+        self._template_bank = []  # List of (rotated_tpl, tpl_std, heading_rad, view_name, center_y_frac)
 
-        tpl_file = Path(template_path) if template_path is not None else DEFAULT_TEMPLATE_PATH
-        if tpl_file.exists():
-            tpl_bgr = cv2.imread(str(tpl_file), cv2.IMREAD_COLOR)
+        if template_path is not None:
+            tpl_file = Path(template_path)
+            if tpl_file.exists():
+                tpl_bgr = cv2.imread(str(tpl_file), cv2.IMREAD_COLOR)
+                if tpl_bgr is not None:
+                    self.set_template(tpl_bgr)
+            return
+
+        tdir = Path(templates_dir) if templates_dir is not None else DEFAULT_CAR_TEMPLATES_DIR
+        loaded_views = []
+        if tdir.is_dir():
+            for view_name, heading_rad in VIEW_HEADINGS_RAD.items():
+                p = tdir / f"{view_name}.jpg"
+                if p.exists():
+                    im = cv2.imread(str(p), cv2.IMREAD_COLOR)
+                    if im is not None:
+                        loaded_views.append((view_name, im, heading_rad))
+
+        if loaded_views:
+            self.set_multi_view_templates(loaded_views)
+        elif DEFAULT_SINGLE_TEMPLATE_PATH.exists():
+            tpl_bgr = cv2.imread(str(DEFAULT_SINGLE_TEMPLATE_PATH), cv2.IMREAD_COLOR)
             if tpl_bgr is not None:
                 self.set_template(tpl_bgr)
 
+    def _prepare_img(self, img_bgr: np.ndarray) -> np.ndarray:
+        if self.use_color and img_bgr.ndim == 3:
+            return img_bgr.copy()
+        if img_bgr.ndim == 3:
+            return cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        return img_bgr.copy()
+
     def set_template(self, template_bgr: np.ndarray):
-        """Sets the BGR kernel/template image used for similarity matching."""
+        """Sets a single BGR/grayscale kernel image (swept across full 360 degrees)."""
         if template_bgr is None or template_bgr.size == 0:
             return
-        if template_bgr.ndim == 3:
-            self.template_gray = cv2.cvtColor(template_bgr, cv2.COLOR_BGR2GRAY)
-        else:
-            self.template_gray = template_bgr.copy()
+        prepared = self._prepare_img(template_bgr)
+        self.template_img = prepared
+        self._base_views = [("custom", prepared, 0.0, False)]
         self._rebuild_template_bank()
 
-    def _estimate_car_px_width(self) -> float:
-        """Estimates PiCar pixel width at room center using calibrated homography."""
+    def set_multi_view_templates(self, views: list[tuple[str, np.ndarray, float]]):
+        """Sets multiple oblique directional templates [(name, bgr_img, heading_rad), ...]."""
+        prepared_views = []
+        for name, img, heading in views:
+            if img is not None and img.size > 0:
+                prepared_views.append((name, self._prepare_img(img), float(heading), True))
+        if not prepared_views:
+            return
+        self.template_img = prepared_views[0][1]
+        self._base_views = prepared_views
+        self._rebuild_template_bank()
+
+    def _estimate_car_px_size(self) -> float:
+        """Estimates PiCar pixel size at room center using calibrated homography."""
         if self.H is None:
-            return 64.0
+            return 72.0
         try:
             H_inv = np.linalg.inv(self.H)
             cx_m, cy_m = self.width_m * 0.5, self.height_m * 0.5
@@ -73,53 +127,64 @@ class FloorplanMapper:
             dx_px = float(np.hypot(px[1, 0] - px[0, 0], px[1, 1] - px[0, 1]))
             dy_px = float(np.hypot(px[2, 0] - px[0, 0], px[2, 1] - px[0, 1]))
             est = (dx_px + dy_px) * 0.5
-            return float(np.clip(est, 28.0, 220.0))
+            return float(np.clip(est, 28.0, 260.0))
         except Exception:
-            return 64.0
+            return 72.0
+
+    def _rotate_template(self, img: np.ndarray, deg: float) -> np.ndarray:
+        if abs(deg) < 1e-3:
+            return img
+        h, w = img.shape[:2]
+        center = (w / 2.0, h / 2.0)
+        M = cv2.getRotationMatrix2D(center, deg, 1.0)
+        cos_a = abs(M[0, 0])
+        sin_a = abs(M[0, 1])
+        new_w = max(16, int(round(h * sin_a + w * cos_a)))
+        new_h = max(16, int(round(h * cos_a + w * sin_a)))
+        M[0, 2] += (new_w / 2.0) - center[0]
+        M[1, 2] += (new_h / 2.0) - center[1]
+        return cv2.warpAffine(
+            img,
+            M,
+            (new_w, new_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
 
     def _rebuild_template_bank(self):
-        """Precomputes multi-scale and rotated templates for fast TM_CCOEFF_NORMED matching."""
+        """Precomputes multi-scale & multi-angle kernels for fast TM_CCOEFF_NORMED matching."""
         self._template_bank = []
-        if self.template_gray is None or self.template_gray.size == 0:
+        if not self._base_views:
             return
 
-        th, tw = self.template_gray.shape[:2]
-        aspect = th / max(1.0, float(tw))
-        base_w = self._estimate_car_px_width()
+        base_px = self._estimate_car_px_size()
+        scale_factors = (0.72, 1.0, 1.35)
 
-        # Cover expected metric scale plus perspective variation across room depth
-        scale_widths = sorted({
-            int(np.clip(round(base_w * s), 24, 260))
-            for s in (0.72, 1.0, 1.35)
-        })
-        angles_deg = range(0, 360, 30)
+        for view_name, base_img, base_heading, is_multi_view in self._base_views:
+            th, tw = base_img.shape[:2]
+            max_dim = max(1.0, float(max(tw, th)))
 
-        for target_w in scale_widths:
-            target_h = max(16, int(round(target_w * aspect)))
-            resized = cv2.resize(self.template_gray, (target_w, target_h), interpolation=cv2.INTER_AREA)
-            center = (target_w / 2.0, target_h / 2.0)
+            # Multi-view oblique car bank sweeps small local tilts around each of 4 views;
+            # single flat template sweeps full 360 degrees.
+            angle_offsets = (-20, 0, 20) if is_multi_view else range(0, 360, 30)
+            center_y_frac = 0.58 if is_multi_view else 0.50
 
-            for deg in angles_deg:
-                if deg == 0:
-                    rot_tpl = resized
-                else:
-                    M = cv2.getRotationMatrix2D(center, deg, 1.0)
-                    cos_a = abs(M[0, 0])
-                    sin_a = abs(M[0, 1])
-                    new_w = max(16, int(round(target_h * sin_a + target_w * cos_a)))
-                    new_h = max(16, int(round(target_h * cos_a + target_w * sin_a)))
-                    M[0, 2] += (new_w / 2.0) - center[0]
-                    M[1, 2] += (new_h / 2.0) - center[1]
-                    rot_tpl = cv2.warpAffine(
-                        resized,
-                        M,
-                        (new_w, new_h),
-                        flags=cv2.INTER_LINEAR,
-                        borderMode=cv2.BORDER_REPLICATE,
-                    )
-                # Store template and approximate image-space heading (0 deg = +x)
-                heading_rad = float(-np.deg2rad(deg))
-                self._template_bank.append((rot_tpl, heading_rad))
+            seen_sizes = set()
+            for factor in scale_factors:
+                target_max = int(np.clip(round(base_px * factor), 28, 280))
+                scale = target_max / max_dim
+                target_w = max(16, int(round(tw * scale)))
+                target_h = max(16, int(round(th * scale)))
+                if (target_w, target_h) in seen_sizes:
+                    continue
+                seen_sizes.add((target_w, target_h))
+
+                resized = cv2.resize(base_img, (target_w, target_h), interpolation=cv2.INTER_AREA)
+                for deg in angle_offsets:
+                    rot_tpl = self._rotate_template(resized, float(deg))
+                    tpl_std = float(np.std(rot_tpl))
+                    heading_rad = float((base_heading - np.deg2rad(deg) + np.pi) % (2 * np.pi) - np.pi)
+                    self._template_bank.append((rot_tpl, tpl_std, heading_rad, view_name, center_y_frac))
 
     def set_corners_from_pixels(self, pts_px: list[tuple[float, float]]) -> bool:
         """
@@ -154,37 +219,74 @@ class FloorplanMapper:
         """Returns True iff metric coordinates (x_m, y_m) lie inside the calibrated room rectangle."""
         return 0.0 <= x_m <= self.width_m and 0.0 <= y_m <= self.height_m
 
-    def _match_in_region(self, search_gray: np.ndarray, offset_x: int, offset_y: int) -> tuple | None:
-        fh, fw = search_gray.shape[:2]
+    def _match_in_region(self, search_img: np.ndarray, offset_x: int, offset_y: int) -> tuple | None:
+        fh, fw = search_img.shape[:2]
+        scale = self.search_scale if fw >= 320 else 1.0
+        if scale < 1.0:
+            sw = max(32, int(round(fw * scale)))
+            sh = max(32, int(round(fh * scale)))
+            scaled_search = cv2.resize(search_img, (sw, sh), interpolation=cv2.INTER_AREA)
+        else:
+            sw, sh = fw, fh
+            scaled_search = search_img
+
         best = None
         best_val = -1.0
 
-        for tpl, angle_rad in self._template_bank:
+        for tpl, _full_std, angle_rad, view_name, cy_frac in self._template_bank:
             th, tw = tpl.shape[:2]
-            if th > fh or tw > fw:
-                continue
-            res = cv2.matchTemplate(search_gray, tpl, cv2.TM_CCOEFF_NORMED)
+            if scale < 1.0:
+                stw = max(12, int(round(tw * scale)))
+                sth = max(12, int(round(th * scale)))
+                if sth > sh or stw > sw:
+                    continue
+                stpl = cv2.resize(tpl, (stw, sth), interpolation=cv2.INTER_AREA)
+                stpl_std = float(np.std(stpl))
+            else:
+                stw, sth = tw, th
+                if sth > sh or stw > sw:
+                    continue
+                stpl = tpl
+                stpl_std = _full_std
+
+            res = cv2.matchTemplate(scaled_search, stpl, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
-            if np.isfinite(max_val) and max_val > best_val:
-                best_val = float(max_val)
-                x0 = offset_x + int(max_loc[0])
-                y0 = offset_y + int(max_loc[1])
-                best = (best_val, x0, y0, tw, th, angle_rad)
+            if not np.isfinite(max_val):
+                continue
+
+            lx, ly = int(max_loc[0]), int(max_loc[1])
+            patch = scaled_search[ly:ly + sth, lx:lx + stw]
+            patch_std = float(np.std(patch)) if patch.size else 0.0
+            contrast_gate = min(1.0, patch_std / max(1.0, 0.55 * stpl_std)) if stpl_std > 1.0 else 1.0
+            score = float(max_val) * contrast_gate
+
+            if score > best_val:
+                best_val = score
+                inv_scale = 1.0 / scale
+                x0 = offset_x + int(round(lx * inv_scale))
+                y0 = offset_y + int(round(ly * inv_scale))
+                orig_w = int(round(stw * inv_scale))
+                orig_h = int(round(sth * inv_scale))
+                best = (best_val, x0, y0, orig_w, orig_h, angle_rad, view_name, cy_frac)
 
         return best
 
     def get_rover_poses(self, frame: np.ndarray) -> dict:
-        """Tracks PiCar-X via normalized cross-correlation kernel similarity against car_template.jpg."""
+        """Tracks PiCar-X via multi-view normalized cross-correlation kernel similarity."""
         if self.H is None or not self._template_bank:
             self.last_rover_px = None
             self.last_rover_bbox = None
             self.last_match_score = 0.0
+            self.last_matched_view = ""
             return {}
 
-        frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
-        fh, fw = frame_gray.shape[:2]
+        tpl_is_color = self.template_img is not None and self.template_img.ndim == 3
+        if tpl_is_color and frame.ndim == 3:
+            search_img = frame
+        else:
+            search_img = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        fh, fw = search_img.shape[:2]
 
-        # Fast local search around previous lock, with automatic full-frame fallback
         match = None
         if self.last_rover_px is not None:
             pad = 160
@@ -193,24 +295,26 @@ class FloorplanMapper:
             ry0 = max(0, ly - pad)
             rx1 = min(fw, lx + pad)
             ry1 = min(fh, ly + pad)
-            local = self._match_in_region(frame_gray[ry0:ry1, rx0:rx1], rx0, ry0)
+            local = self._match_in_region(search_img[ry0:ry1, rx0:rx1], rx0, ry0)
             if local is not None and local[0] >= self.match_threshold:
                 match = local
 
         if match is None:
-            match = self._match_in_region(frame_gray, 0, 0)
+            match = self._match_in_region(search_img, 0, 0)
 
         if match is None or match[0] < self.match_threshold:
             self.last_rover_px = None
             self.last_rover_bbox = None
             self.last_match_score = float(match[0]) if match is not None else 0.0
+            self.last_matched_view = ""
             return {}
 
-        score, x0, y0, tw, th, tpl_heading = match
-        cx_px = x0 + tw / 2.0
-        cy_px = y0 + th / 2.0
+        score, x0, y0, tw, th, tpl_heading, view_name, cy_frac = match
+        cx_px = x0 + tw * 0.5
+        cy_px = y0 + th * cy_frac
 
         self.last_match_score = score
+        self.last_matched_view = view_name
         self.last_rover_px = (float(cx_px), float(cy_px))
         self.last_rover_bbox = (x0, y0, x0 + tw, y0 + th)
 
