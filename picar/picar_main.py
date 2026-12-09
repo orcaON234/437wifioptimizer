@@ -21,35 +21,24 @@ class PiCarServer:
         self.latest_rssi = {}
         self.clients = set()
 
-    def scan_iphone_rssi(self) -> dict[str, float]:
-        """Reads the stationary iPhone hotspot's signal strength without dropping home Wi-Fi."""
+    def read_connected_rssi(self) -> dict[str, float]:
+        """Reads live signal strength (dBm) to the currently connected home Wi-Fi router."""
         try:
             output = subprocess.check_output(
-                ["sudo", "iw", "dev", "wlan0", "scan"],
+                ["iw", "dev", "wlan0", "link"],
                 stderr=subprocess.DEVNULL,
                 text=True,
             )
         except subprocess.CalledProcessError:
             return {}
 
-        current_sig = None
-        for line in output.splitlines():
-            line = line.strip()
-            sig_m = re.match(r"^signal:\s*(-?\d+(?:\.\d+)?)\s*dBm", line)
-            if sig_m:
-                current_sig = float(sig_m.group(1))
-                continue
-            ssid_m = re.match(r"^SSID:\s*(.+)$", line)
-            if ssid_m and current_sig is not None:
-                if ssid_m.group(1).strip() == IPHONE_HOTSPOT_SSID:
-                    return {USAGE_ZONE_NAME: current_sig}
-                current_sig = None
-        return {}
+        sig_m = re.search(r"signal:\s*(-?\d+(?:\.\d+)?)\s*dBm", output)
+        return {"home_router": float(sig_m.group(1))} if sig_m else {}
 
     async def rssi_scan_loop(self):
         """Runs blocking `iw scan` off the event loop at 1 Hz."""
         while True:
-            self.latest_rssi = await asyncio.to_thread(self.scan_iphone_rssi)
+            self.latest_rssi = await asyncio.to_thread(self.read_connected_rssi)
             await asyncio.sleep(1.0)
 
     def handle_manual_drive(self, cmd: str, speed: int = 35):
