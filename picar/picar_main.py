@@ -20,6 +20,8 @@ class PiCarServer:
         self.current_target = None
         self.latest_rssi = {}
         self.clients = set()
+        self.steer_angle = 0
+        self.drive_dir = 0  # 1 = forward, -1 = backward, 0 = stopped
 
     def read_connected_rssi(self) -> dict[str, float]:
         """Reads live signal strength (dBm) to the currently connected home Wi-Fi router."""
@@ -43,19 +45,34 @@ class PiCarServer:
 
     def handle_manual_drive(self, cmd: str, speed: int = 35):
         if cmd == "forward":
-            self.nav.px.set_dir_servo_angle(0)
+            self.drive_dir = 1
             self.nav.px.forward(speed)
         elif cmd == "backward":
-            self.nav.px.set_dir_servo_angle(0)
+            self.drive_dir = -1
             self.nav.px.backward(speed)
         elif cmd == "left":
-            self.nav.px.set_dir_servo_angle(-25)
-            self.nav.px.forward(speed)
+            self.steer_angle = max(-35, self.steer_angle - 15)
+            self.nav.px.set_dir_servo_angle(self.steer_angle)
+            if self.drive_dir == 1:
+                self.nav.px.forward(speed)
+            elif self.drive_dir == -1:
+                self.nav.px.backward(speed)
         elif cmd == "right":
-            self.nav.px.set_dir_servo_angle(25)
-            self.nav.px.forward(speed)
+            self.steer_angle = min(35, self.steer_angle + 15)
+            self.nav.px.set_dir_servo_angle(self.steer_angle)
+            if self.drive_dir == 1:
+                self.nav.px.forward(speed)
+            elif self.drive_dir == -1:
+                self.nav.px.backward(speed)
+        elif cmd == "center":
+            self.steer_angle = 0
+            self.nav.px.set_dir_servo_angle(0)
         elif cmd in ("stop", "emergency_stop"):
+            self.drive_dir = 0
+            self.steer_angle = 0
             self.nav.stop()
+
+        print(f"[MANUAL] cmd={cmd} | steer={self.steer_angle}° | dir={self.drive_dir}")
 
     async def ws_handler(self, websocket):
         self.clients.add(websocket)
@@ -76,7 +93,7 @@ class PiCarServer:
                         if self.mode == "manual":
                             self.nav.stop()
 
-                elif msg_type in ("forward", "backward", "left", "right", "stop"):
+                elif msg_type in ("forward", "backward", "left", "right", "center", "stop",):
                     if self.mode == "manual":
                         self.handle_manual_drive(msg_type, data.get("speed", 35))
 
@@ -84,6 +101,7 @@ class PiCarServer:
                     if data.get("pose") is not None:
                         self.latest_pose = tuple(data["pose"])
                     self.current_target = tuple(data["target"]) if data.get("target") else None
+                
 
         except websockets.ConnectionClosed:
             pass

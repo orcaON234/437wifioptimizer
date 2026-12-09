@@ -7,6 +7,7 @@ class PiCarNavigator:
         self.px = Picarx()
         self.speed = drive_speed
         self.tol = goal_tolerance_m
+        self.px.set_dir_servo_angle(0)
 
     @staticmethod
     def _wrap_angle(angle_rad: float) -> float:

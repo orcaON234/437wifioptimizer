@@ -15,7 +15,7 @@ PC_PORT = 8765
 PICAR_WS_URI = "ws://192.168.10.2:8766"  # Replace with your PiCar-X IP
 WINDOW_NAME = "Overhead Floorplan Feed"
 
-ROOM_WIDTH_M = 30
+ROOM_WIDTH_M = 3.0
 ROOM_HEIGHT_M = 2.8
 
 
@@ -75,7 +75,8 @@ class HostOrchestrator:
                                 if not self.active_path and self.survey_waypoints:
                                     self.survey_waypoints.pop(0)
                                     self.dwell_until = time.time() + 2.5
-            except Exception:
+            except Exception as e:
+                print(f"PiCar-X disconnected ({e}) — retrying in 2s...")
                 self.picar_ws = None
                 await asyncio.sleep(2.0)
 
@@ -208,6 +209,8 @@ class HostOrchestrator:
                     await self.send_picar({"type": "left"})
                 elif key == ord("d"):
                     await self.send_picar({"type": "right"})
+                elif key == ord("c"):
+                    await self.send_picar({"type": "center"})
                 if key == ord("q"):
                     break
                 elif key == ord("r"):
