@@ -12,11 +12,11 @@ from path_planner import ShortestPathPlanner
 
 PC_HOST = "0.0.0.0"
 PC_PORT = 8765
-PICAR_WS_URI = "ws://192.168.1.150:8766"  # Replace with your PiCar-X IP
+PICAR_WS_URI = "ws://192.168.10.2:8766"  # Replace with your PiCar-X IP
 WINDOW_NAME = "Overhead Floorplan Feed"
 
-ROOM_WIDTH_M = 4.0
-ROOM_HEIGHT_M = 3.0
+ROOM_WIDTH_M = 30
+ROOM_HEIGHT_M = 2.8
 
 
 class HostOrchestrator:
@@ -184,6 +184,30 @@ class HostOrchestrator:
                 cv2.imshow(WINDOW_NAME, vis)
 
                 key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    break
+                elif key == ord("r"):
+                    self.mapper.clicked_corners_px.clear()
+                    self.mapper.H = None
+                    print("Corners reset — click 4 corners again.")
+                elif key == ord("g"):  # Start autonomous survey
+                    self.survey_waypoints = self.planner.generate_survey_waypoints(spacing_m=0.60)
+                    self.active_path = []
+                    self.survey_active = True
+                    await self.send_picar({"type": "set_mode", "mode": "auto"})
+                    print(f"Survey started with {len(self.survey_waypoints)} grid points")
+                elif key == ord(" "):  # Emergency stop / manual stop
+                    self.survey_active = False
+                    self.active_path = []
+                    await self.send_picar({"type": "emergency_stop"})
+                elif key == ord("w"):
+                    await self.send_picar({"type": "forward"})
+                elif key == ord("s"):
+                    await self.send_picar({"type": "backward"})
+                elif key == ord("a"):
+                    await self.send_picar({"type": "left"})
+                elif key == ord("d"):
+                    await self.send_picar({"type": "right"})
                 if key == ord("q"):
                     break
                 elif key == ord("r"):
