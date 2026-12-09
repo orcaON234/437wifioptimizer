@@ -35,7 +35,10 @@ def poll_iw_stations(interface: str = INTERFACE) -> dict[str, float]:
             continue
 
         # Matches "signal: -54 [-56, -58] dBm" or "signal avg: -55 dBm"
-        signal_match = re.search(r"signal(?:\s+avg)?:\s*(-?\d+(?:\.\d+)?)\s*dBm", line)
+        signal_match = re.search(
+            r"signal(?:\s+avg)?:\s*(-?\d+(?:\.\d+)?)(?:\s*\[[^\]]+\])?\s*dBm",
+            line,
+        )
         if signal_match and current_mac:
             label = DEVICE_MAP.get(current_mac, current_mac)
             readings[label] = float(signal_match.group(1))

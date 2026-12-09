@@ -1,0 +1,241 @@
+import asyncio
+import json
+import math
+import subprocess
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "host_laptop"))
+sys.path.insert(0, str(REPO_ROOT / "picar"))
+
+
+def _install_stub_modules():
+    """Provide minimal stubs for cv2 and picarx when running on a headless dev PC."""
+    if "cv2" not in sys.modules:
+        cv2_stub = types.ModuleType("cv2")
+        aruco_stub = types.SimpleNamespace(
+            DICT_4X4_50=0,
+            getPredefinedDictionary=lambda d: d,
+            DetectorParameters=lambda: object(),
+            ArucoDetector=lambda d, p: types.SimpleNamespace(
+                detectMarkers=lambda frame: (None, None, None)
+            ),
+        )
+        cv2_stub.aruco = aruco_stub
+        cv2_stub.findHomography = lambda src, dst: (np.eye(3, dtype=np.float32), None)
+        cv2_stub.perspectiveTransform = lambda pt, H: pt
+        sys.modules["cv2"] = cv2_stub
+
+    if "picarx" not in sys.modules:
+        picarx_stub = types.ModuleType("picarx")
+
+        class DummyPicarx:
+            def __init__(self):
+                self.ultrasonic = MagicMock()
+                self.ultrasonic.read.return_value = 100.0
+                self.stop = MagicMock()
+                self.forward = MagicMock()
+                self.backward = MagicMock()
+                self.set_dir_servo_angle = MagicMock()
+
+        picarx_stub.Picarx = DummyPicarx
+        sys.modules["picarx"] = picarx_stub
+
+    if "websockets" not in sys.modules:
+        ws_stub = types.ModuleType("websockets")
+        ws_stub.connect = MagicMock()
+        sys.modules["websockets"] = ws_stub
+
+
+_install_stub_modules()
+
+from floorplan_mapper import FloorplanMapper  # noqa: E402
+from path_planner import ShortestPathPlanner  # noqa: E402
+from rssi_heatmap import WifiHeatmapOptimizer  # noqa: E402
+from picar_navigator import PiCarNavigator  # noqa: E402
+import rssi_daemon  # noqa: E402
+
+
+class TestFloorplanAndPathPlanner(unittest.TestCase):
+    def test_grid_conversions_and_obstacle_inflation(self):
+        mapper = FloorplanMapper(4.0, 3.0, grid_res_m=0.10)
+        self.assertEqual((mapper.rows, mapper.cols), (30, 40))
+
+        with self.assertRaises(RuntimeError):
+            mapper.pixel_to_meters((100.0, 100.0))
+
+        mapper.register_obstacle_box(1.0, 1.0, 1.2, 1.2, label="table", inflate_m=0.15)
+        r, c = mapper.meters_to_grid(1.1, 1.1)
+        self.assertEqual(mapper.occupancy_grid[r, c], 1)
+        self.assertEqual(mapper.semantic_grid[r, c], "table")
+
+    def test_astar_routes_around_obstacle_and_prevents_corner_cutting(self):
+        mapper = FloorplanMapper(2.0, 2.0, grid_res_m=0.20)
+        planner = ShortestPathPlanner(mapper)
+
+        # Vertical wall across center leaving top gap open
+        mapper.occupancy_grid[2:, 5] = 1
+
+        path = planner.astar_meters((0.3, 1.5), (1.7, 1.5))
+        self.assertTrue(len(path) >= 3)
+        for x, y in path:
+            r, c = mapper.meters_to_grid(x, y)
+            self.assertEqual(mapper.occupancy_grid[r, c], 0)
+
+    def test_astar_goal_inside_obstacle_falls_back_and_blocked_returns_empty(self):
+        mapper = FloorplanMapper(1.0, 1.0, grid_res_m=0.20)
+        planner = ShortestPathPlanner(mapper)
+
+        mapper.occupancy_grid[2, 2] = 1
+        fallback_path = planner.astar_meters((0.1, 0.1), (0.5, 0.5))
+        self.assertTrue(len(fallback_path) >= 1)
+
+        # Completely blocked grid -> no valid path
+        mapper.occupancy_grid[:, :] = 1
+        self.assertEqual(planner.astar_meters((0.1, 0.1), (0.9, 0.9)), [])
+
+    def test_survey_waypoints_skip_obstacles_and_serpentine(self):
+        mapper = FloorplanMapper(1.8, 1.8, grid_res_m=0.10)
+        mapper.occupancy_grid[:, :3] = 1
+        planner = ShortestPathPlanner(mapper)
+        wps = planner.generate_survey_waypoints(spacing_m=0.60)
+        self.assertTrue(len(wps) > 0)
+        for x, y in wps:
+            r, c = mapper.meters_to_grid(x, y)
+            self.assertEqual(mapper.occupancy_grid[r, c], 0)
+
+
+class TestWifiHeatmapOptimizer(unittest.TestCase):
+    def test_empty_samples_and_empty_dict_ignored(self):
+        mapper = FloorplanMapper(2.0, 2.0, grid_res_m=0.20)
+        opt = WifiHeatmapOptimizer(mapper)
+        opt.add_measurement(0.5, 0.5, {})
+        self.assertEqual(opt.compute_idw_heatmaps(), {})
+        self.assertEqual(opt.rank_top_locations(), [])
+
+    def test_exact_hit_feasibility_and_separation(self):
+        mapper = FloorplanMapper(3.0, 3.0, grid_res_m=0.25)
+        # Put a couch in the middle
+        mapper.register_obstacle_box(1.2, 1.2, 1.6, 1.6, label="couch", inflate_m=0.0)
+        opt = WifiHeatmapOptimizer(mapper)
+
+        # Sample right on cell center (0.125, 0.125) near wall -> strong signal
+        opt.add_measurement(0.125, 0.125, {"couch": -42.0, "desk": -48.0})
+        # Open floor sample with slightly weaker signal
+        opt.add_measurement(1.5, 0.8, {"couch": -55.0, "desk": -58.0})
+        # Far corner weak signal
+        opt.add_measurement(2.875, 2.875, {"couch": -75.0, "desk": -78.0})
+
+        heatmaps = opt.compute_idw_heatmaps()
+        self.assertIn("couch", heatmaps)
+        self.assertFalse(np.isnan(heatmaps["couch"]).any())
+        self.assertAlmostEqual(float(heatmaps["couch"][0, 0]), -42.0, places=2)
+
+        top = opt.rank_top_locations(top_k=3, min_separation_m=0.75)
+        self.assertEqual(len(top), 3)
+        self.assertEqual(top[0]["rank"], 1)
+        # Top ranked cell must not be occupied
+        r0, c0 = mapper.meters_to_grid(top[0]["x_m"], top[0]["y_m"])
+        self.assertEqual(mapper.occupancy_grid[r0, c0], 0)
+        # Spatial separation respected
+        for i in range(len(top)):
+            for j in range(i + 1, len(top)):
+                d = math.hypot(top[i]["x_m"] - top[j]["x_m"], top[i]["y_m"] - top[j]["y_m"])
+                self.assertGreaterEqual(d, 0.75 - 1e-6)
+
+
+class TestPiCarNavigatorAndRssiDaemon(unittest.TestCase):
+    def test_navigator_goal_ultrasonic_forward_and_reverse(self):
+        nav = PiCarNavigator(drive_speed=35, goal_tolerance_m=0.12)
+
+        # Goal reached
+        self.assertTrue(nav.step_toward_waypoint((1.0, 1.0, 0.0), (1.05, 1.02)))
+        nav.px.stop.assert_called()
+        nav.px.set_dir_servo_angle.assert_called_with(0)
+
+        # Ultrasonic obstacle < 20 cm stops rover
+        nav.px.stop.reset_mock()
+        nav.px.ultrasonic.read.return_value = 12.0
+        self.assertFalse(nav.step_toward_waypoint((0.0, 0.0, 0.0), (1.0, 0.0)))
+        nav.px.stop.assert_called_once()
+
+        # Clear path ahead -> forward
+        nav.px.ultrasonic.read.return_value = 120.0
+        self.assertFalse(nav.step_toward_waypoint((0.0, 0.0, 0.0), (1.0, 0.2)))
+        nav.px.forward.assert_called_with(35)
+
+        # Target behind (> 105 deg) -> backward
+        self.assertFalse(nav.step_toward_waypoint((0.0, 0.0, 0.0), (-1.0, 0.1)))
+        nav.px.backward.assert_called_with(35)
+
+    def test_poll_iw_stations_parsing_and_error(self):
+        sample_iw = (
+            "Station aa:bb:cc:11:22:33 (on wlan1)\n"
+            "\tsignal:  \t-54 [-56, -58] dBm\n"
+            "Station DE:AD:BE:EF:00:01 (on wlan1)\n"
+            "\tsignal avg:\t-67 dBm\n"
+        )
+        with patch("subprocess.check_output", return_value=sample_iw):
+            readings = rssi_daemon.poll_iw_stations("wlan1")
+        self.assertEqual(readings["living_room_couch"], -54.0)
+        self.assertEqual(readings["de:ad:be:ef:00:01"], -67.0)
+
+        with patch("subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "iw")):
+            self.assertEqual(rssi_daemon.poll_iw_stations("wlan1"), {})
+
+
+class TestAndroidPythonProtocolIntegration(unittest.TestCase):
+    def test_phone_app_pc_payload_feeds_heatmap_optimizer(self):
+        """Simulates receiving Android PcWebSocketClient frames & Option A RSSI telemetry."""
+        mapper = FloorplanMapper(3.0, 3.0, grid_res_m=0.25)
+        opt = WifiHeatmapOptimizer(mapper)
+
+        # Simulate Android phone sending binary JPEG + Option A JSON packets
+        fake_jpeg = b"\xff\xd8\xff\xe0MOCK_JPEG\xff\xd9"
+        phone_packets = [
+            fake_jpeg,
+            json.dumps({
+                "type": "rssi_telemetry",
+                "timestamp": 1733700000.0,
+                "source": "phone_app",
+                "zone": "living_room_couch",
+                "ssid": "PiCarHotspot",
+                "bssid": "aa:bb:cc:11:22:33",
+                "rssi_dbm": {"living_room_couch": -51},
+            }),
+            json.dumps({
+                "type": "rssi_telemetry",
+                "timestamp": 1733700001.0,
+                "source": "phone_app",
+                "zone": "tv_stand",
+                "ssid": "PiCarHotspot",
+                "bssid": "aa:bb:cc:44:55:66",
+                "rssi_dbm": {"tv_stand": -62},
+            }),
+        ]
+
+        received_frames = 0
+        for pkt in phone_packets:
+            if isinstance(pkt, (bytes, bytearray)):
+                self.assertTrue(pkt.startswith(b"\xff\xd8") and pkt.endswith(b"\xff\xd9"))
+                received_frames += 1
+            else:
+                msg = json.loads(pkt)
+                if msg.get("type") == "rssi_telemetry":
+                    opt.add_measurement(0.5, 0.5, msg["rssi_dbm"])
+
+        self.assertEqual(received_frames, 1)
+        ranked = opt.rank_top_locations(top_k=1)
+        self.assertEqual(len(ranked), 1)
+        self.assertIn("living_room_couch", ranked[0]["zone_breakdown"])
+        self.assertIn("tv_stand", ranked[0]["zone_breakdown"])
+
+
+if __name__ == "__main__":
+    unittest.main()
