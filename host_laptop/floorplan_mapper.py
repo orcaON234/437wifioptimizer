@@ -1,6 +1,7 @@
 import cv2
 import numpy as np
 
+
 class FloorplanMapper:
     def __init__(self, room_width_m: float, room_height_m: float, grid_res_m: float = 0.10):
         self.width_m = room_width_m
@@ -14,9 +15,10 @@ class FloorplanMapper:
 
         self.clicked_corners_px = []
         self.H = None
-        self.prev_xy = None  # Used to estimate heading from motion vector
+        self.prev_xy = None
+        self.last_heading = 0.0
 
-        # Default HSV color bounds for a bright roof patch on PiCar-X (e.g., neon green/orange tape)
+        # Default HSV color bounds for a bright green roof patch on PiCar-X
         self.hsv_lower = np.array([35, 100, 100])
         self.hsv_upper = np.array([85, 255, 255])
 
@@ -48,7 +50,7 @@ class FloorplanMapper:
         return float(world_pt[0]), float(world_pt[1])
 
     def get_rover_poses(self, frame: np.ndarray) -> dict:
-        """Tracks PiCar-X via top-down color/contour centroid and derives heading from movement."""
+        """Tracks PiCar-X via top-down color centroid and derives heading from accumulated movement."""
         if self.H is None:
             return {}
 
@@ -70,14 +72,15 @@ class FloorplanMapper:
         cy_px = M["m01"] / M["m00"]
         x_m, y_m = self.pixel_to_meters((cx_px, cy_px))
 
-        heading = 0.0
-        if self.prev_xy is not None:
+        if self.prev_xy is None:
+            self.prev_xy = (x_m, y_m)
+        else:
             dx, dy = x_m - self.prev_xy[0], y_m - self.prev_xy[1]
-            if np.hypot(dx, dy) > 0.03:  # Update heading once car moves >3cm
-                heading = float(np.arctan2(dy, dx))
-        self.prev_xy = (x_m, y_m)
+            if np.hypot(dx, dy) > 0.03:
+                self.last_heading = float(np.arctan2(dy, dx))
+                self.prev_xy = (x_m, y_m)
 
-        return {"pi_car_1": (x_m, y_m, heading)}
+        return {"pi_car_1": (x_m, y_m, self.last_heading)}
 
     def meters_to_grid(self, x_m: float, y_m: float) -> tuple[int, int]:
         col = int(np.clip(np.floor(x_m / self.res), 0, self.cols - 1))

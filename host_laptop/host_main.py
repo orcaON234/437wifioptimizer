@@ -13,10 +13,11 @@ from path_planner import ShortestPathPlanner
 PC_HOST = "0.0.0.0"
 PC_PORT = 8765
 PICAR_WS_URI = "ws://192.168.1.150:8766"  # Replace with your PiCar-X IP
+WINDOW_NAME = "Overhead Floorplan Feed"
 
-# Tape-measured living room + hallway bounding box in meters
 ROOM_WIDTH_M = 4.0
 ROOM_HEIGHT_M = 3.0
+
 
 class HostOrchestrator:
     def __init__(self):
@@ -26,7 +27,8 @@ class HostOrchestrator:
 
         self.latest_frame = None
         self.latest_poses = {}
-        self.latest_rssi = {}          # Merged latest {zone: dbm} across phones
+        self.latest_rssi = {}
+        self.last_rssi_time = 0.0
         self.survey_active = False
         self.survey_waypoints = []
         self.active_path = []
@@ -34,6 +36,23 @@ class HostOrchestrator:
         self.picar_ws = None
 
         os.makedirs("snapshots", exist_ok=True)
+
+    def _on_mouse_click(self, event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN and len(self.mapper.clicked_corners_px) < 4:
+            self.mapper.clicked_corners_px.append((float(x), float(y)))
+            print(f"Corner {len(self.mapper.clicked_corners_px)}/4 set at ({x}, {y})")
+            if len(self.mapper.clicked_corners_px) == 4 and self.latest_frame is not None:
+                ok = self.mapper.calibrate_homography(self.latest_frame)
+                print(f"Floorplan calibration: {'SUCCESS' if ok else 'FAILED'}")
+
+    def _ingest_rssi(self, rssi_dict: dict):
+        if not rssi_dict:
+            return
+        self.latest_rssi.update(rssi_dict)
+        self.last_rssi_time = time.time()
+        if "pi_car_1" in self.latest_poses:
+            x_m, y_m, _ = self.latest_poses["pi_car_1"]
+            self.optimizer.add_measurement(x_m, y_m, dict(self.latest_rssi))
 
     async def connect_picar(self):
         """Maintains outgoing WebSocket link to PiCar-X (:8766) for autonomous navigation."""
@@ -44,13 +63,19 @@ class HostOrchestrator:
                     print(f"Connected to PiCar-X at {PICAR_WS_URI}")
                     async for msg in ws:
                         data = json.loads(msg)
-                        if data.get("waypoint_reached") and self.active_path:
-                            self.active_path.pop(0)
-                            if not self.active_path and self.survey_waypoints:
-                                # Reached survey grid point: pause 2.5s to log clean RSSI
-                                self.survey_waypoints.pop(0)
-                                self.dwell_until = time.time() + 2.5
-            except Exception as e:
+
+                        if data.get("rssi_dbm"):
+                            self._ingest_rssi(data["rssi_dbm"])
+
+                        reached_target = data.get("reached_target")
+                        if data.get("waypoint_reached") and reached_target and self.active_path:
+                            tx, ty = self.active_path[0]
+                            if np.hypot(reached_target[0] - tx, reached_target[1] - ty) < 1e-3:
+                                self.active_path.pop(0)
+                                if not self.active_path and self.survey_waypoints:
+                                    self.survey_waypoints.pop(0)
+                                    self.dwell_until = time.time() + 2.5
+            except Exception:
                 self.picar_ws = None
                 await asyncio.sleep(2.0)
 
@@ -66,7 +91,6 @@ class HostOrchestrator:
         print("Android client connected to Host PC")
         try:
             async for message in websocket:
-                # 1. Binary message = CameraX JPEG frame
                 if isinstance(message, bytes):
                     arr = np.frombuffer(message, np.uint8)
                     frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -75,13 +99,12 @@ class HostOrchestrator:
                         self.latest_poses = self.mapper.get_rover_poses(frame)
                     continue
 
-                # 2. Text message = Control action or Option A RSSI JSON
                 data = json.loads(message)
                 action = data.get("action") or data.get("type")
 
                 if action == "calibrate_floorplan" and self.latest_frame is not None:
                     ok = self.mapper.calibrate_homography(self.latest_frame)
-                    print(f"Floorplan calibration: {'SUCCESS' if ok else 'FAILED (check 4 markers)'}")
+                    print(f"Floorplan calibration: {'SUCCESS' if ok else 'FAILED (click 4 corners first)'}")
 
                 elif action == "floorplan_snapshot" and self.latest_frame is not None:
                     fname = f"snapshots/floorplan_{int(time.time())}.jpg"
@@ -107,30 +130,30 @@ class HostOrchestrator:
                     print("EMERGENCY STOP triggered")
 
                 elif "rssi_dbm" in data:
-                    # Option A JSON: {"zone": "work_desk", "rssi_dbm": {"work_desk": -54}}
-                    self.latest_rssi.update(data["rssi_dbm"])
-                    if "pi_car_1" in self.latest_poses:
-                        x_m, y_m, _ = self.latest_poses["pi_car_1"]
-                        self.optimizer.add_measurement(x_m, y_m, dict(self.latest_rssi))
+                    self._ingest_rssi(data["rssi_dbm"])
 
         except websockets.ConnectionClosed:
             print("Android client disconnected")
 
     async def navigation_and_ui_loop(self):
         """Plans A* paths, streams poses to PiCar-X, and renders live floorplan/results."""
+        window_ready = False
+
         while True:
             pose = self.latest_poses.get("pi_car_1")
 
             if self.survey_active and pose is not None:
                 if time.time() < self.dwell_until:
-                    # Dwelling at survey point to collect stationary RSSI samples
-                    if self.latest_rssi:
+                    if self.latest_rssi and (time.time() - self.last_rssi_time < 3.0):
                         self.optimizer.add_measurement(pose[0], pose[1], dict(self.latest_rssi))
                 elif not self.active_path and self.survey_waypoints:
-                    # Compute A* shortest path to next survey waypoint
-                    self.active_path = self.planner.astar_meters((pose[0], pose[1]), self.survey_waypoints[0])
+                    path = self.planner.astar_meters((pose[0], pose[1]), self.survey_waypoints[0])
+                    if path:
+                        self.active_path = path
+                    else:
+                        skipped = self.survey_waypoints.pop(0)
+                        print(f"Skipping unreachable waypoint: {skipped}")
                 elif not self.survey_waypoints and not self.active_path:
-                    # Survey complete! Compute top 3 router spots
                     self.survey_active = False
                     await self.send_picar({"type": "set_mode", "mode": "manual"})
                     top_spots = self.optimizer.rank_top_locations(top_k=3)
@@ -145,16 +168,30 @@ class HostOrchestrator:
                 "target": list(target) if target else None,
             })
 
-            # Live OpenCV debug preview
             if self.latest_frame is not None:
+                if not window_ready:
+                    cv2.namedWindow(WINDOW_NAME)
+                    cv2.setMouseCallback(WINDOW_NAME, self._on_mouse_click)
+                    window_ready = True
+
                 vis = self.latest_frame.copy()
+                for idx, (cx, cy) in enumerate(self.mapper.clicked_corners_px):
+                    cv2.circle(vis, (int(cx), int(cy)), 6, (0, 0, 255), -1)
+                    cv2.putText(vis, f"C{idx}", (int(cx) + 8, int(cy)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+
                 status = f"H_OK={self.mapper.H is not None} | Pose={tuple(round(v, 2) for v in pose) if pose else None} | Samples={len(self.optimizer.samples)}"
                 cv2.putText(vis, status, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
-                cv2.imshow("Overhead ArUco Feed", vis)
-                if cv2.waitKey(1) & 0xFF == ord("q"):
-                    break
+                cv2.imshow(WINDOW_NAME, vis)
 
-            await asyncio.sleep(0.05)  # 20 Hz pose & UI tick
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    break
+                elif key == ord("r"):
+                    self.mapper.clicked_corners_px.clear()
+                    self.mapper.H = None
+                    print("Corners reset — click 4 corners again.")
+
+            await asyncio.sleep(0.05)
 
     async def run(self):
         async with websockets.serve(self.android_handler, PC_HOST, PC_PORT, max_size=2**22):
@@ -163,14 +200,7 @@ class HostOrchestrator:
                 self.connect_picar(),
                 self.navigation_and_ui_loop(),
             )
-            
-    def _on_mouse_click(self, event, x, y, flags, param):
-        if event == cv2.EVENT_LBUTTONDOWN and len(self.mapper.clicked_corners_px) < 4:
-            self.mapper.clicked_corners_px.append((float(x), float(y)))
-            print(f"Corner {len(self.mapper.clicked_corners_px)}/4 set at ({x}, {y})")
-            if len(self.mapper.clicked_corners_px) == 4:
-                ok = self.mapper.calibrate_homography(self.latest_frame)
-                print(f"Floorplan calibration: {'SUCCESS' if ok else 'FAILED'}")
+
 
 if __name__ == "__main__":
     asyncio.run(HostOrchestrator().run())

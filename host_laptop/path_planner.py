@@ -1,10 +1,10 @@
 import heapq
 import numpy as np
 
+
 class ShortestPathPlanner:
     def __init__(self, mapper):
         self.mapper = mapper
-        # 8-directional grid moves: (d_row, d_col, step_cost)
         self.neighbors = [
             (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
             (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414),
@@ -15,6 +15,11 @@ class ShortestPathPlanner:
         start = self.mapper.meters_to_grid(*start_xy)
         goal = self.mapper.meters_to_grid(*goal_xy)
         grid = self.mapper.occupancy_grid
+
+        if grid[start] == 1:
+            start = self._nearest_free_cell(start)
+            if start is None:
+                return []
 
         if grid[goal] == 1:
             goal = self._nearest_free_cell(goal)
@@ -36,7 +41,6 @@ class ShortestPathPlanner:
                     continue
                 if grid[nr, nc] == 1:
                     continue
-                # Prevent diagonal corner-cutting across obstacle corners
                 if dr != 0 and dc != 0 and (grid[current[0], nc] == 1 or grid[nr, current[1]] == 1):
                     continue
 
@@ -48,7 +52,7 @@ class ShortestPathPlanner:
                     h = np.hypot(goal[0] - nr, goal[1] - nc)
                     heapq.heappush(open_heap, (tentative_g + h, neighbor))
 
-        return []  # No valid path
+        return []
 
     def _nearest_free_cell(self, cell: tuple[int, int]) -> tuple[int, int] | None:
         free_rows, free_cols = np.where(self.mapper.occupancy_grid == 0)
@@ -59,7 +63,6 @@ class ShortestPathPlanner:
         return int(free_rows[idx]), int(free_cols[idx])
 
     def _reconstruct_and_simplify(self, came_from: dict, current: tuple[int, int]) -> list[tuple[float, float]]:
-        """Reconstructs grid path and removes collinear intermediate points for smooth driving."""
         cells = [current]
         while current in came_from:
             current = came_from[current]
@@ -82,7 +85,6 @@ class ShortestPathPlanner:
         return [self.mapper.grid_to_meters(r, c) for r, c in simplified]
 
     def generate_survey_waypoints(self, spacing_m: float = 0.60) -> list[tuple[float, float]]:
-        """Generates a serpentine grid of free survey waypoints across the room & hallway."""
         step = max(1, int(round(spacing_m / self.mapper.res)))
         waypoints = []
         reverse = False
