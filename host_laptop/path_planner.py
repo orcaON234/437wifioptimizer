@@ -97,3 +97,35 @@ class ShortestPathPlanner:
                     waypoints.append(self.mapper.grid_to_meters(r, c))
             reverse = not reverse
         return waypoints
+
+    def generate_corner_survey_waypoints(
+        self,
+        margin_m: float = 0.35,
+        include_center: bool = True,
+    ) -> list[tuple[float, float]]:
+        """
+        Generates a compact 4-corner (+ optional center) survey loop inset by margin_m
+        from the floorplan boundary—ideal for small bounded rooms before solving MCLP.
+        """
+        mx = min(margin_m, self.mapper.width_m * 0.25)
+        my = min(margin_m, self.mapper.height_m * 0.25)
+        candidates = [
+            (mx, my),
+            (self.mapper.width_m - mx, my),
+            (self.mapper.width_m - mx, self.mapper.height_m - my),
+            (mx, self.mapper.height_m - my),
+        ]
+        if include_center:
+            candidates.append((self.mapper.width_m * 0.5, self.mapper.height_m * 0.5))
+
+        waypoints = []
+        for x_m, y_m in candidates:
+            cell = self.mapper.meters_to_grid(x_m, y_m)
+            if self.mapper.occupancy_grid[cell] == 1:
+                cell = self._nearest_free_cell(cell)
+                if cell is None:
+                    continue
+            pt = self.mapper.grid_to_meters(*cell)
+            if pt not in waypoints:
+                waypoints.append(pt)
+        return waypoints

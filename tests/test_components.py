@@ -20,6 +20,8 @@ sys.path.insert(0, str(REPO_ROOT / "picar"))
 def _install_stub_modules():
     """Provide minimal stubs for cv2 and picarx when running on a headless dev PC."""
     if "cv2" not in sys.modules:
+        from PIL import Image
+
         cv2_stub = types.ModuleType("cv2")
         aruco_stub = types.SimpleNamespace(
             DICT_4X4_50=0,
@@ -30,8 +32,35 @@ def _install_stub_modules():
             ),
         )
         cv2_stub.aruco = aruco_stub
+        cv2_stub.IMREAD_COLOR = 1
+        cv2_stub.COLOR_BGR2GRAY = 6
+        cv2_stub.INTER_AREA = 3
+        cv2_stub.INTER_LINEAR = 1
+        cv2_stub.BORDER_REPLICATE = 1
+        cv2_stub.TM_CCOEFF_NORMED = 5
         cv2_stub.findHomography = lambda src, dst: (np.eye(3, dtype=np.float32), None)
         cv2_stub.perspectiveTransform = lambda pt, H: pt
+        cv2_stub.imread = lambda path, flags=1: np.asarray(Image.open(path).convert("RGB"))[:, :, ::-1].copy()
+        cv2_stub.cvtColor = lambda img, code: np.mean(img, axis=2).astype(np.uint8) if img.ndim == 3 else img
+        cv2_stub.resize = lambda img, dsize, interpolation=0: np.asarray(
+            Image.fromarray(img).resize(dsize)
+        )
+        cv2_stub.getRotationMatrix2D = lambda center, angle, scale: np.array(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32
+        )
+        cv2_stub.warpAffine = lambda img, M, dsize, flags=0, borderMode=0: np.asarray(
+            Image.fromarray(img).resize(dsize)
+        )
+        cv2_stub.matchTemplate = lambda img, tpl, method: np.zeros(
+            (max(1, img.shape[0] - tpl.shape[0] + 1), max(1, img.shape[1] - tpl.shape[1] + 1)),
+            dtype=np.float32,
+        )
+        cv2_stub.minMaxLoc = lambda res: (
+            float(np.min(res)),
+            float(np.max(res)),
+            (0, 0),
+            tuple(int(v) for v in np.unravel_index(int(np.argmax(res)), res.shape)[::-1]),
+        )
         sys.modules["cv2"] = cv2_stub
 
     if "picarx" not in sys.modules:
@@ -79,6 +108,40 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
         self.assertEqual(mapper.occupancy_grid[r, c], 1)
         self.assertEqual(mapper.semantic_grid[r, c], "table")
 
+        self.assertTrue(mapper.is_in_boundary(0.0, 0.0))
+        self.assertTrue(mapper.is_in_boundary(4.0, 3.0))
+        self.assertFalse(mapper.is_in_boundary(-0.05, 1.5))
+        self.assertFalse(mapper.is_in_boundary(2.0, 3.05))
+
+    def test_template_matching_car_recognition(self):
+        mapper = FloorplanMapper(3.0, 2.8, grid_res_m=0.10, match_threshold=0.50)
+        self.assertIsNotNone(mapper.template_gray)
+        self.assertEqual(mapper.template_gray.shape, (370, 550))
+        self.assertTrue(mapper.set_corners_from_pixels([(0, 0), (300, 0), (300, 280), (0, 280)]))
+        self.assertGreater(len(mapper._template_bank), 0)
+
+        frame = np.zeros((280, 300, 3), dtype=np.uint8)
+
+        # Below threshold -> returns empty pose
+        self.assertEqual(mapper.get_rover_poses(frame), {})
+        self.assertIsNone(mapper.last_rover_bbox)
+
+        # High similarity peak at (100, 80) -> detects rover bbox & pose
+        def fake_match(img, tpl, method):
+            res = np.zeros(
+                (max(1, img.shape[0] - tpl.shape[0] + 1), max(1, img.shape[1] - tpl.shape[1] + 1)),
+                dtype=np.float32,
+            )
+            if res.shape[0] > 80 and res.shape[1] > 100:
+                res[80, 100] = 0.85
+            return res
+
+        with patch.object(sys.modules["cv2"], "matchTemplate", side_effect=fake_match):
+            poses = mapper.get_rover_poses(frame)
+        self.assertIn("pi_car_1", poses)
+        self.assertIsNotNone(mapper.last_rover_bbox)
+        self.assertAlmostEqual(mapper.last_match_score, 0.85, places=2)
+
     def test_astar_routes_around_obstacle_and_prevents_corner_cutting(self):
         mapper = FloorplanMapper(2.0, 2.0, grid_res_m=0.20)
         planner = ShortestPathPlanner(mapper)
@@ -110,6 +173,17 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
         planner = ShortestPathPlanner(mapper)
         wps = planner.generate_survey_waypoints(spacing_m=0.60)
         self.assertTrue(len(wps) > 0)
+        for x, y in wps:
+            r, c = mapper.meters_to_grid(x, y)
+            self.assertEqual(mapper.occupancy_grid[r, c], 0)
+
+    def test_corner_survey_waypoints_four_corners_plus_center(self):
+        mapper = FloorplanMapper(3.0, 2.8, grid_res_m=0.10)
+        # Block bottom-right corner with furniture
+        mapper.register_obstacle_box(2.4, 2.2, 3.0, 2.8, label="couch", inflate_m=0.0)
+        planner = ShortestPathPlanner(mapper)
+        wps = planner.generate_corner_survey_waypoints(margin_m=0.35, include_center=True)
+        self.assertEqual(len(wps), 5)
         for x, y in wps:
             r, c = mapper.meters_to_grid(x, y)
             self.assertEqual(mapper.occupancy_grid[r, c], 0)
@@ -325,10 +399,25 @@ class TestAndroidPythonProtocolIntegration(unittest.TestCase):
 
             orch.picar_ws = FakePicarWs()
             orch.phase = "surveying"
-            orch.latest_poses = {"pi_car_1": (0.3, 0.3, 0.0)}
+            orch.latest_ultrasonic_cm = 42.5
+            orch.latest_poses = {"pi_car_1": (0.3, 0.3, 0.15)}
+            orch._update_boundary_state(orch.latest_poses["pi_car_1"])
+            self.assertTrue(orch.in_boundary)
             orch._ingest_rssi({"desk": -70.0, "couch": -70.0})
-            orch.latest_poses = {"pi_car_1": (1.7, 1.7, 0.0)}
+
+            # Leaving boundary flips in_boundary to False and skips polluting optimizer
+            orch.latest_poses = {"pi_car_1": (-0.25, 0.3, 0.15)}
+            orch._update_boundary_state(orch.latest_poses["pi_car_1"])
+            self.assertFalse(orch.in_boundary)
+            orch._ingest_rssi({"desk": -90.0, "couch": -90.0})
+            self.assertEqual(len(orch.optimizer.samples), 1)
+
+            # Re-entering boundary flips in_boundary back to True
+            orch.latest_poses = {"pi_car_1": (1.7, 1.7, 0.25)}
+            orch._update_boundary_state(orch.latest_poses["pi_car_1"])
+            self.assertTrue(orch.in_boundary)
             orch._ingest_rssi({"desk": -46.0, "couch": -48.0})
+            self.assertEqual(len(orch.optimizer.samples), 2)
 
             def run_coro(coro):
                 try:
@@ -349,12 +438,16 @@ class TestAndroidPythonProtocolIntegration(unittest.TestCase):
             self.assertTrue(len(orch.active_path) >= 1)
             self.assertFalse(orch.should_terminate)
 
-            # Verify single CSV file traced all ongoing samples cleanly
+            # Verify single CSV file traced all ongoing samples with full MCLP fields
             with open(csv_path, newline="", encoding="utf-8") as f:
                 rows = list(csv.DictReader(f))
-            self.assertEqual(len(rows), 4)
+            self.assertEqual(len(rows), 6)
             self.assertEqual({r["zone"] for r in rows}, {"desk", "couch"})
-            self.assertEqual(rows[-1]["phase"], "surveying")
+            self.assertEqual(rows[2]["in_boundary"], "False")
+            self.assertEqual(rows[2]["feasibility_label"], "out_of_boundary")
+            self.assertEqual(rows[-1]["in_boundary"], "True")
+            self.assertEqual(rows[-1]["ultrasonic_cm"], "42.5")
+            self.assertGreater(float(rows[-1]["mclp_zone_cov_prob"]), 0.9)
 
             # Simulate reaching the optimal spot (active_path emptied by waypoint_reached)
             orch.active_path = []

@@ -30,16 +30,22 @@ class HostOrchestrator:
         self.latest_frame = None
         self.latest_poses = {}
         self.latest_rssi = {}
+        self.latest_ultrasonic_cm = None
         self.last_rssi_time = 0.0
+        self.in_boundary = None
         self.phase = "idle"  # "idle" | "surveying" | "navigating_to_optimal" | "completed"
         self.survey_waypoints = []
         self.active_path = []
         self.top_placements = []
         self.optimal_spot = None
         self.dwell_until = 0.0
+        self.waypoint_started_at = 0.0
+        self.waypoint_timeout_s = 15.0
         self.picar_ws = None
         self.should_terminate = False
         self.heatmap_log_path = heatmap_log_path
+        self._sample_seq = 0
+        self._cached_feasibility = None
 
         os.makedirs("snapshots", exist_ok=True)
         self._reset_heatmap_csv()
@@ -60,20 +66,92 @@ class HostOrchestrator:
         parent = os.path.dirname(self.heatmap_log_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
+        self._sample_seq = 0
+        self._cached_feasibility = None
         with open(self.heatmap_log_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow(["timestamp", "phase", "x_m", "y_m", "zone", "rssi_dbm"])
+            writer.writerow([
+                "sample_id",
+                "timestamp",
+                "phase",
+                "x_m",
+                "y_m",
+                "heading_rad",
+                "in_boundary",
+                "target_x_m",
+                "target_y_m",
+                "ultrasonic_cm",
+                "feasibility_label",
+                "feasibility_penalty_db",
+                "zone",
+                "rssi_dbm",
+                "mclp_zone_cov_prob",
+            ])
 
-    def _record_measurement(self, x_m: float, y_m: float, rssi_dict: dict):
+    def _update_boundary_state(self, pose: tuple[float, float, float] | None):
+        new_state = self.mapper.is_in_boundary(pose[0], pose[1]) if pose is not None else None
+        if new_state != self.in_boundary:
+            if new_state is False:
+                print(f"WARNING: Rover left calibrated boundary at ({pose[0]:.2f}, {pose[1]:.2f}) m")
+            elif new_state is True and self.in_boundary is False:
+                print(f"Rover re-entered boundary at ({pose[0]:.2f}, {pose[1]:.2f}) m")
+            self.in_boundary = new_state
+
+    def _record_measurement(self, pose: tuple[float, float, float], rssi_dict: dict):
         if not rssi_dict:
             return
+        x_m, y_m, heading = pose
+        in_bound = self.mapper.is_in_boundary(x_m, y_m)
         sample = dict(rssi_dict)
-        self.optimizer.add_measurement(x_m, y_m, sample)
+
+        if in_bound:
+            self.optimizer.add_measurement(x_m, y_m, sample)
+
+        if self._cached_feasibility is None:
+            self._cached_feasibility = self.optimizer._build_feasibility_penalty()
+
+        if in_bound:
+            r, c = self.mapper.meters_to_grid(x_m, y_m)
+            feas_db = float(self._cached_feasibility[r, c])
+            if not np.isfinite(feas_db):
+                feas_label = "blocked"
+            elif feas_db == 0.0:
+                feas_label = "wall_or_shelf"
+            else:
+                feas_label = "open_floor"
+        else:
+            feas_db = float("-inf")
+            feas_label = "out_of_boundary"
+
+        target = self.active_path[0] if self.active_path else None
+        tx = round(float(target[0]), 3) if target else ""
+        ty = round(float(target[1]), 3) if target else ""
+        us_cm = round(float(self.latest_ultrasonic_cm), 1) if self.latest_ultrasonic_cm is not None else ""
+
+        self._sample_seq += 1
         ts = round(time.time(), 3)
         with open(self.heatmap_log_path, "a", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             for zone, dbm in sorted(sample.items()):
-                writer.writerow([ts, self.phase, round(float(x_m), 3), round(float(y_m), 3), zone, dbm])
+                logit = float(np.clip((float(dbm) - (-65.0)) / 4.0, -40.0, 40.0))
+                cov_prob = round(1.0 / (1.0 + float(np.exp(-logit))), 4)
+                writer.writerow([
+                    self._sample_seq,
+                    ts,
+                    self.phase,
+                    round(float(x_m), 3),
+                    round(float(y_m), 3),
+                    round(float(heading), 3),
+                    in_bound,
+                    tx,
+                    ty,
+                    us_cm,
+                    feas_label,
+                    round(feas_db, 2) if np.isfinite(feas_db) else "-inf",
+                    zone,
+                    dbm,
+                    cov_prob,
+                ])
             f.flush()
 
     def _ingest_rssi(self, rssi_dict: dict):
@@ -82,19 +160,30 @@ class HostOrchestrator:
         self.latest_rssi.update(rssi_dict)
         self.last_rssi_time = time.time()
         if "pi_car_1" in self.latest_poses:
-            x_m, y_m, _ = self.latest_poses["pi_car_1"]
-            self._record_measurement(x_m, y_m, self.latest_rssi)
+            self._record_measurement(self.latest_poses["pi_car_1"], self.latest_rssi)
 
-    async def _start_survey(self):
+    async def _start_survey(self, mode: str = "corners"):
         self._reset_heatmap_csv()
-        self.survey_waypoints = self.planner.generate_survey_waypoints(spacing_m=0.60)
+        if mode == "grid":
+            self.survey_waypoints = self.planner.generate_survey_waypoints(spacing_m=0.60)
+        else:
+            self.survey_waypoints = self.planner.generate_corner_survey_waypoints(
+                margin_m=0.35, include_center=True
+            )
         self.active_path = []
         self.top_placements = []
         self.optimal_spot = None
         self.dwell_until = 0.0
+        self.waypoint_started_at = 0.0
         self.phase = "surveying"
         await self.send_picar({"type": "set_mode", "mode": "auto"})
-        print(f"Survey started with {len(self.survey_waypoints)} grid points (tracing to {self.heatmap_log_path})")
+        print(f"Survey started ({mode}) with {len(self.survey_waypoints)} points (tracing to {self.heatmap_log_path})")
+        if self.mapper.H is None:
+            print("WARNING: Homography not calibrated (click 4 corners in the OpenCV window first).")
+        if "pi_car_1" not in self.latest_poses:
+            print("WARNING: PiCar pose is None (template similarity below threshold or car out of view).")
+        if self.picar_ws is None:
+            print(f"WARNING: PiCar not connected at {PICAR_WS_URI} — car will not move until connected.")
 
     async def _stop_and_terminate(self, reason: str):
         self.phase = "completed"
@@ -150,6 +239,9 @@ class HostOrchestrator:
                             break
                         data = json.loads(msg)
 
+                        if data.get("ultrasonic_cm") is not None:
+                            self.latest_ultrasonic_cm = float(data["ultrasonic_cm"])
+
                         if data.get("rssi_dbm"):
                             self._ingest_rssi(data["rssi_dbm"])
 
@@ -158,6 +250,7 @@ class HostOrchestrator:
                             tx, ty = self.active_path[0]
                             if np.hypot(reached_target[0] - tx, reached_target[1] - ty) < 1e-3:
                                 self.active_path.pop(0)
+                                self.waypoint_started_at = time.time() if self.active_path else 0.0
                                 if not self.active_path and self.phase == "surveying" and self.survey_waypoints:
                                     self.survey_waypoints.pop(0)
                                     self.dwell_until = time.time() + 2.5
@@ -187,6 +280,7 @@ class HostOrchestrator:
                     if frame is not None:
                         self.latest_frame = frame
                         self.latest_poses = self.mapper.get_rover_poses(frame)
+                        self._update_boundary_state(self.latest_poses.get("pi_car_1"))
                     continue
 
                 data = json.loads(message)
@@ -224,15 +318,22 @@ class HostOrchestrator:
     async def step_navigation_tick(self):
         """Advances one survey/navigation state tick and streams nav_update to PiCar-X."""
         pose = self.latest_poses.get("pi_car_1")
+        self._update_boundary_state(pose)
 
         if self.phase == "surveying" and pose is not None:
             if time.time() < self.dwell_until:
                 if self.latest_rssi and (time.time() - self.last_rssi_time < 3.0):
-                    self._record_measurement(pose[0], pose[1], self.latest_rssi)
+                    self._record_measurement(pose, self.latest_rssi)
+            elif self.active_path and self.waypoint_started_at > 0 and (time.time() - self.waypoint_started_at > self.waypoint_timeout_s):
+                skipped = self.survey_waypoints.pop(0) if self.survey_waypoints else None
+                self.active_path = []
+                self.waypoint_started_at = 0.0
+                print(f"Waypoint timed out / blocked — skipping {skipped}")
             elif not self.active_path and self.survey_waypoints:
                 path = self.planner.astar_meters((pose[0], pose[1]), self.survey_waypoints[0])
                 if path:
                     self.active_path = path
+                    self.waypoint_started_at = time.time()
                 else:
                     skipped = self.survey_waypoints.pop(0)
                     print(f"Skipping unreachable waypoint: {skipped}")
@@ -279,28 +380,56 @@ class HostOrchestrator:
                     window_ready = True
 
                 vis = self.latest_frame.copy()
+                if len(self.mapper.clicked_corners_px) == 4:
+                    poly = np.array(self.mapper.clicked_corners_px, dtype=np.int32)
+                    cv2.polylines(vis, [poly], True, (0, 255, 255), 2)
                 for idx, (cx, cy) in enumerate(self.mapper.clicked_corners_px):
                     cv2.circle(vis, (int(cx), int(cy)), 6, (0, 0, 255), -1)
                     cv2.putText(vis, f"C{idx}", (int(cx) + 8, int(cy)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
 
+                if self.mapper.last_rover_bbox is not None:
+                    x0, y0, x1, y1 = self.mapper.last_rover_bbox
+                    cv2.rectangle(vis, (x0, y0), (x1, y1), (255, 0, 255), 2)
+                    cv2.putText(
+                        vis,
+                        f"sim={self.mapper.last_match_score:.2f}",
+                        (x0, max(15, y0 - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5,
+                        (255, 0, 255),
+                        2,
+                    )
+                if self.mapper.last_rover_px is not None:
+                    rx, ry = int(self.mapper.last_rover_px[0]), int(self.mapper.last_rover_px[1])
+                    cv2.circle(vis, (rx, ry), 5, (0, 255, 0) if self.in_boundary else (0, 0, 255), -1)
+
                 status = (
-                    f"Phase={self.phase} | H_OK={self.mapper.H is not None} | "
+                    f"Phase={self.phase} | PiCar={'OK' if self.picar_ws else 'OFF'} | "
+                    f"H_OK={self.mapper.H is not None} | InBound={self.in_boundary} | "
+                    f"Sim={self.mapper.last_match_score:.2f} | "
                     f"Pose={tuple(round(v, 2) for v in pose) if pose else None} | "
                     f"Samples={len(self.optimizer.samples)}"
                 )
-                cv2.putText(vis, status, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+                cv2.putText(vis, status, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 0), 2)
                 cv2.imshow(WINDOW_NAME, vis)
 
                 key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
+                if key in (ord("q"), ord("Q")):
                     self.should_terminate = True
                     break
-                elif key == ord("r"):
+                elif key in (ord("r"), ord("R")):
                     self.mapper.clicked_corners_px.clear()
                     self.mapper.H = None
                     print("Corners reset — click 4 corners again.")
-                elif key == ord("g"):
-                    await self._start_survey()
+                elif key in (ord("t"), ord("T")):
+                    roi = cv2.selectROI(WINDOW_NAME, self.latest_frame, fromCenter=False, showCrosshair=True)
+                    rx, ry, rw, rh = [int(v) for v in roi]
+                    if rw >= 16 and rh >= 16:
+                        crop = self.latest_frame[ry:ry + rh, rx:rx + rw]
+                        self.mapper.set_template(crop)
+                        print(f"Updated car template from live ROI: {rw}x{rh}")
+                elif key in (ord("g"), ord("G")):
+                    await self._start_survey(mode="corners")
                 elif key == ord(" "):
                     self.phase = "idle"
                     self.active_path = []
