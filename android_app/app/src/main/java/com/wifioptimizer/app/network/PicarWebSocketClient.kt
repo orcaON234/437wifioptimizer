@@ -31,7 +31,7 @@ class PicarWebSocketClient(
         onTextMessage = { text ->
             runCatching {
                 val obj = JSONObject(text)
-                val mode = obj.optString("mode", "READY").ifBlank { "READY" }
+                val mode = obj.optString("mode", "READY").trim().uppercase().ifBlank { "READY" }
                 val ultrasonic = if (obj.has("ultrasonic_cm") && !obj.isNull("ultrasonic_cm")) {
                     val value = obj.getDouble("ultrasonic_cm").toFloat()
                     if (value.isFinite() && value >= 0f) value else null

@@ -93,9 +93,11 @@ class PiCarServer:
                         if self.mode == "manual":
                             self.nav.stop()
 
-                elif msg_type in ("forward", "backward", "left", "right", "center", "stop",):
-                    if self.mode == "manual":
-                        self.handle_manual_drive(msg_type, data.get("speed", 35))
+                elif msg_type == "manual_drive" or msg_type in ("forward", "backward", "left", "right", "center", "stop"):
+                    drive_cmd = data.get("action") or data.get("command") or msg_type
+                    if self.mode == "manual" and drive_cmd in ("forward", "backward", "left", "right", "center", "stop"):
+                        speed = max(0, min(100, int(data.get("speed", 35))))
+                        self.handle_manual_drive(drive_cmd, speed)
 
                 elif msg_type == "nav_update":
                     if data.get("pose") is not None:

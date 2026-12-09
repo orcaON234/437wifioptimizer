@@ -58,7 +58,9 @@ _install_stub_modules()
 from floorplan_mapper import FloorplanMapper  # noqa: E402
 from path_planner import ShortestPathPlanner  # noqa: E402
 from rssi_heatmap import WifiHeatmapOptimizer  # noqa: E402
+import host_main  # noqa: E402
 from picar_navigator import PiCarNavigator  # noqa: E402
+import picar_main  # noqa: E402
 import rssi_daemon  # noqa: E402
 
 
@@ -149,6 +151,32 @@ class TestWifiHeatmapOptimizer(unittest.TestCase):
                 d = math.hypot(top[i]["x_m"] - top[j]["x_m"], top[i]["y_m"] - top[j]["y_m"])
                 self.assertGreaterEqual(d, 0.75 - 1e-6)
 
+    def test_mclp_zone_weights_interference_and_multi_ap_submodularity(self):
+        mapper = FloorplanMapper(4.0, 2.0, grid_res_m=0.25)
+        opt = WifiHeatmapOptimizer(mapper)
+
+        # Left side favors desk, right side favors couch
+        opt.add_measurement(0.25, 0.25, {"desk": -48.0, "couch": -82.0})
+        opt.add_measurement(3.75, 0.25, {"desk": -82.0, "couch": -48.0})
+
+        # Heavy weight on desk -> optimal spot near left wall
+        desk_heavy = opt.rank_top_locations(top_k=1, zone_weights={"desk": 3.0, "couch": 0.5})
+        self.assertLess(desk_heavy[0]["x_m"], 1.5)
+
+        # Heavy interference on desk -> shifts toward couch
+        interfered = opt.rank_top_locations(
+            top_k=1,
+            zone_weights={"desk": 1.0, "couch": 1.0},
+            interference_db_by_zone={"desk": 25.0, "couch": 0.0},
+        )
+        self.assertGreater(interfered[0]["x_m"], 2.5)
+
+        # 2-AP Submodular Greedy MCLP increases joint coverage significantly over 1 AP
+        two_aps = opt.solve_mclp_greedy(num_aps=2, min_separation_m=1.0)
+        self.assertEqual(len(two_aps), 2)
+        self.assertGreater(two_aps[1]["mclp_coverage_pct"], two_aps[0]["mclp_coverage_pct"])
+        self.assertGreater(two_aps[1]["mclp_coverage_pct"], 75.0)
+
 
 class TestPiCarNavigatorAndRssiDaemon(unittest.TestCase):
     def test_navigator_goal_ultrasonic_forward_and_reverse(self):
@@ -235,6 +263,95 @@ class TestAndroidPythonProtocolIntegration(unittest.TestCase):
         self.assertEqual(len(ranked), 1)
         self.assertIn("living_room_couch", ranked[0]["zone_breakdown"])
         self.assertIn("tv_stand", ranked[0]["zone_breakdown"])
+
+    def test_picar_server_handles_android_manual_drive_and_mode(self):
+        """Verifies picar_main.PiCarServer handles Android manual_drive JSON."""
+        server = picar_main.PiCarServer()
+
+        class FakeWebSocket:
+            def __init__(self, messages):
+                self._messages = list(messages)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self._messages:
+                    raise StopAsyncIteration
+                return self._messages.pop(0)
+
+        # In websockets, ConnectionClosed is caught; provide dummy exception class if stubbed
+        if not hasattr(sys.modules["websockets"], "ConnectionClosed"):
+            sys.modules["websockets"].ConnectionClosed = Exception
+
+        ws = FakeWebSocket([
+            json.dumps({"type": "manual_drive", "action": "forward", "speed": 40}),
+            json.dumps({"type": "manual_drive", "action": "left", "speed": 150}),
+            json.dumps({"type": "manual_drive", "action": "center"}),
+            json.dumps({"type": "set_mode", "mode": "auto"}),
+            json.dumps({"type": "manual_drive", "action": "forward", "speed": 35}),  # Ignored in auto
+            json.dumps({"type": "emergency_stop"}),
+        ])
+        coro = server.ws_handler(ws)
+        try:
+            while True:
+                coro.send(None)
+        except StopIteration:
+            pass
+
+        server.nav.px.forward.assert_any_call(40)
+        server.nav.px.forward.assert_any_call(100)  # Clamped from 150
+        server.nav.px.set_dir_servo_angle.assert_any_call(-15)
+        server.nav.px.set_dir_servo_angle.assert_any_call(0)
+        self.assertEqual(server.mode, "manual")
+        server.nav.px.stop.assert_called()
+
+    def test_host_orchestrator_drives_to_optimal_spot_stops_and_terminates(self):
+        """Verifies survey completion runs MCLP, routes to optimal spot, stops, and terminates."""
+        orch = host_main.HostOrchestrator()
+        orch.mapper = FloorplanMapper(2.0, 2.0, grid_res_m=0.20)
+        orch.optimizer = WifiHeatmapOptimizer(orch.mapper)
+        orch.planner = ShortestPathPlanner(orch.mapper)
+
+        sent_payloads = []
+
+        class FakePicarWs:
+            async def send(self, raw):
+                sent_payloads.append(json.loads(raw))
+
+        orch.picar_ws = FakePicarWs()
+        orch.latest_poses = {"pi_car_1": (0.3, 0.3, 0.0)}
+        orch.optimizer.add_measurement(0.3, 0.3, {"desk": -70.0, "couch": -70.0})
+        orch.optimizer.add_measurement(1.7, 1.7, {"desk": -46.0, "couch": -48.0})
+
+        def run_coro(coro):
+            try:
+                while True:
+                    coro.send(None)
+            except StopIteration:
+                pass
+
+        # Start survey with all waypoints already visited -> transitions to navigating_to_optimal
+        orch.phase = "surveying"
+        orch.survey_waypoints = []
+        orch.active_path = []
+        run_coro(orch.step_navigation_tick())
+
+        self.assertEqual(orch.phase, "navigating_to_optimal")
+        self.assertIsNotNone(orch.optimal_spot)
+        self.assertGreater(orch.optimal_spot["x_m"], 1.0)
+        self.assertTrue(len(orch.active_path) >= 1)
+        self.assertFalse(orch.should_terminate)
+
+        # Simulate reaching the optimal spot (active_path emptied by waypoint_reached)
+        orch.active_path = []
+        run_coro(orch.step_navigation_tick())
+
+        self.assertEqual(orch.phase, "completed")
+        self.assertTrue(orch.should_terminate)
+        msg_types = [p.get("type") for p in sent_payloads]
+        self.assertIn("emergency_stop", msg_types)
+        self.assertIn("set_mode", msg_types)
 
 
 if __name__ == "__main__":

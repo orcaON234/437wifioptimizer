@@ -1,6 +1,7 @@
 package com.wifioptimizer.app.data
 
 import android.content.Context
+import com.wifioptimizer.app.model.CameraOrientationMode
 import com.wifioptimizer.app.model.CameraResolution
 import com.wifioptimizer.app.model.WifiModeRole
 
@@ -50,4 +51,16 @@ class SettingsStore(context: Context) {
     var jpegQuality: Int
         get() = prefs.getInt("cam_quality", 75)
         set(value) = prefs.edit().putInt("cam_quality", value).apply()
+
+    var orientationMode: CameraOrientationMode
+        get() {
+            val saved = prefs.getString("cam_orientation", CameraOrientationMode.AUTO.name)
+            return runCatching { CameraOrientationMode.valueOf(saved ?: "") }
+                .getOrDefault(CameraOrientationMode.AUTO)
+        }
+        set(value) = prefs.edit().putString("cam_orientation", value.name).apply()
+
+    var extraRotationDeg: Int
+        get() = prefs.getInt("cam_extra_rot", 0)
+        set(value) = prefs.edit().putInt("cam_extra_rot", value).apply()
 }

@@ -17,6 +17,12 @@ enum class CameraResolution(val label: String, val width: Int, val height: Int) 
     HD_720P("1280x720", 1280, 720),
 }
 
+enum class CameraOrientationMode(val label: String) {
+    AUTO("Auto"),
+    PORTRAIT("Portrait"),
+    LANDSCAPE("Landscape"),
+}
+
 data class PcLinkState(
     val host: String = "192.168.1.100",
     val port: Int = 8765,
@@ -42,9 +48,12 @@ data class PicarLinkState(
 data class CameraModeState(
     val enabled: Boolean = false,
     val resolution: CameraResolution = CameraResolution.SD_480P,
+    val orientationMode: CameraOrientationMode = CameraOrientationMode.AUTO,
+    val extraRotationDeg: Int = 0,
     val targetFps: Int = 10,
     val jpegQuality: Int = 75,
     val showArucoGuide: Boolean = true,
+    val previewAspectRatio: Float = 3f / 4f,
     val actualFps: Float = 0f,
     val lastFrameBytes: Int = 0,
 )

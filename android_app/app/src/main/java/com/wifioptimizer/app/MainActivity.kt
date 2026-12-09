@@ -1,6 +1,7 @@
 package com.wifioptimizer.app
 
 import android.Manifest
+import android.content.pm.ActivityInfo
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -13,6 +14,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.wifioptimizer.app.model.CameraOrientationMode
 import com.wifioptimizer.app.ui.WifiOptimizerScreen
 
 class MainActivity : ComponentActivity() {
@@ -24,6 +26,17 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+            LaunchedEffect(uiState.camera.orientationMode) {
+                val targetOrientation = when (uiState.camera.orientationMode) {
+                    CameraOrientationMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_SENSOR
+                    CameraOrientationMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    CameraOrientationMode.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
+                if (requestedOrientation != targetOrientation) {
+                    requestedOrientation = targetOrientation
+                }
+            }
 
             LaunchedEffect(uiState.camera.enabled, uiState.wifi.enabled) {
                 if (uiState.camera.enabled || uiState.wifi.enabled) {

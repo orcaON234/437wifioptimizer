@@ -13,6 +13,7 @@ import com.wifioptimizer.app.camera.FloorplanCameraController
 import com.wifioptimizer.app.data.SettingsStore
 import com.wifioptimizer.app.model.AppUiState
 import com.wifioptimizer.app.model.CameraModeState
+import com.wifioptimizer.app.model.CameraOrientationMode
 import com.wifioptimizer.app.model.CameraResolution
 import com.wifioptimizer.app.model.ConnectionStatus
 import com.wifioptimizer.app.model.PcLinkState
@@ -47,8 +48,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ),
             camera = CameraModeState(
                 resolution = settings.cameraResolution,
+                orientationMode = settings.orientationMode,
+                extraRotationDeg = settings.extraRotationDeg,
                 targetFps = settings.targetFps,
                 jpegQuality = settings.jpegQuality,
+                previewAspectRatio = settings.cameraResolution.height.toFloat() /
+                    settings.cameraResolution.width.toFloat(),
             ),
             wifi = WifiModeState(
                 role = settings.wifiRole,
@@ -94,13 +99,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val cameraController = FloorplanCameraController(
         context = appContext,
-        onFrameEncoded = { jpegBytes, fps ->
+        onFrameEncoded = { jpegBytes, fps, uprightAspectRatio ->
             val sent = pcClient.sendCameraFrame(jpegBytes)
             _uiState.update { state ->
                 state.copy(
                     camera = state.camera.copy(
                         actualFps = fps,
                         lastFrameBytes = jpegBytes.size,
+                        previewAspectRatio = uprightAspectRatio,
                     ),
                     pc = if (sent) state.pc.copy(framesSent = state.pc.framesSent + 1) else state.pc,
                 )
@@ -181,6 +187,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         refreshMissingPermissions()
         cameraController.updateStreamParams(settings.targetFps, settings.jpegQuality)
+        cameraController.updateExtraRotation(settings.extraRotationDeg)
     }
 
     fun refreshMissingPermissions() {
@@ -292,8 +299,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateCameraResolution(resolution: CameraResolution) {
         settings.cameraResolution = resolution
+        val defaultPortraitRatio = resolution.height.toFloat() / resolution.width.toFloat()
         _uiState.update { state ->
-            state.copy(camera = state.camera.copy(resolution = resolution))
+            state.copy(
+                camera = state.camera.copy(
+                    resolution = resolution,
+                    previewAspectRatio = defaultPortraitRatio,
+                )
+            )
         }
         if (_uiState.value.camera.enabled) {
             val owner = boundLifecycleOwner
@@ -301,6 +314,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (owner != null && preview != null) {
                 cameraController.start(owner, preview, resolution)
             }
+        }
+    }
+
+    fun updateCameraOrientationMode(mode: CameraOrientationMode) {
+        settings.orientationMode = mode
+        _uiState.update { state ->
+            state.copy(camera = state.camera.copy(orientationMode = mode))
+        }
+    }
+
+    fun cycleExtraRotation() {
+        val next = (_uiState.value.camera.extraRotationDeg + 90) % 360
+        settings.extraRotationDeg = next
+        cameraController.updateExtraRotation(next)
+        _uiState.update { state ->
+            state.copy(camera = state.camera.copy(extraRotationDeg = next))
         }
     }
 

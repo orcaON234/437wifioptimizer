@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -73,6 +74,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.wifioptimizer.app.MainViewModel
 import com.wifioptimizer.app.model.AppUiState
+import com.wifioptimizer.app.model.CameraOrientationMode
 import com.wifioptimizer.app.model.CameraResolution
 import com.wifioptimizer.app.model.ConnectionStatus
 import com.wifioptimizer.app.model.WifiModeRole
@@ -349,7 +351,7 @@ private fun CameraModeCard(
             if (cam.enabled) {
                 val previewView = remember {
                     PreviewView(context).apply {
-                        scaleType = PreviewView.ScaleType.FIT_CENTER
+                        scaleType = PreviewView.ScaleType.FILL_CENTER
                     }
                 }
 
@@ -358,43 +360,48 @@ private fun CameraModeCard(
                 }
 
                 Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(4f / 3f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color.Black),
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    AndroidView(
-                        factory = { previewView },
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    Box(
+                        modifier = Modifier
+                            .heightIn(max = 420.dp)
+                            .aspectRatio(cam.previewAspectRatio, matchHeightConstraintsFirst = false)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.Black),
+                    ) {
+                        AndroidView(
+                            factory = { previewView },
+                            modifier = Modifier.fillMaxSize(),
+                        )
 
-                    if (cam.showArucoGuide) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val padX = size.width * 0.08f
-                            val padY = size.height * 0.08f
-                            drawRect(
-                                color = Color(0xAA00E676),
-                                topLeft = Offset(padX, padY),
-                                size = Size(size.width - 2 * padX, size.height - 2 * padY),
-                                style = Stroke(width = 3f),
+                        if (cam.showArucoGuide) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val padX = size.width * 0.04f
+                                val padY = size.height * 0.04f
+                                drawRect(
+                                    color = Color(0xCC00E676),
+                                    topLeft = Offset(padX, padY),
+                                    size = Size(size.width - 2 * padX, size.height - 2 * padY),
+                                    style = Stroke(width = 4f),
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = Color(0xAA000000),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(8.dp),
+                        ) {
+                            Text(
+                                "%.1f FPS | %d KB".format(cam.actualFps, cam.lastFrameBytes / 1024),
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                             )
                         }
-                    }
-
-                    Surface(
-                        color = Color(0xAA000000),
-                        shape = RoundedCornerShape(6.dp),
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(8.dp),
-                    ) {
-                        Text(
-                            "%.1f FPS | %d KB".format(cam.actualFps, cam.lastFrameBytes / 1024),
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
                     }
                 }
 
@@ -429,6 +436,19 @@ private fun CameraModeCard(
                             onClick = { viewModel.updateCameraFps(fps) },
                             label = { Text("${fps} FPS") },
                         )
+                    }
+                }
+
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CameraOrientationMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = cam.orientationMode == mode,
+                            onClick = { viewModel.updateCameraOrientationMode(mode) },
+                            label = { Text(mode.label) },
+                        )
+                    }
+                    OutlinedButton(onClick = { viewModel.cycleExtraRotation() }) {
+                        Text("PC Rot: +${cam.extraRotationDeg}°")
                     }
                 }
 

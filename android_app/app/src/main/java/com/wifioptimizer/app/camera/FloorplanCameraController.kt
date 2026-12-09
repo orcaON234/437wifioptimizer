@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class FloorplanCameraController(
     private val context: Context,
-    private val onFrameEncoded: (jpegBytes: ByteArray, fps: Float) -> Unit,
+    private val onFrameEncoded: (jpegBytes: ByteArray, fps: Float, uprightAspectRatio: Float) -> Unit,
     private val onSnapshotCaptured: (jpegBytes: ByteArray) -> Unit,
     private val onError: (String) -> Unit,
 ) {
@@ -42,6 +42,9 @@ class FloorplanCameraController(
     @Volatile
     private var jpegQuality: Int = 75
 
+    @Volatile
+    private var extraRotationDeg: Int = 0
+
     private val snapshotRequested = AtomicBoolean(false)
     private var lastSentTimeMs: Long = 0L
     private var fpsWindowStartMs: Long = 0L
@@ -51,6 +54,10 @@ class FloorplanCameraController(
     fun updateStreamParams(fps: Int, quality: Int) {
         targetFps = fps.coerceIn(1, 20)
         jpegQuality = quality.coerceIn(30, 95)
+    }
+
+    fun updateExtraRotation(deg: Int) {
+        extraRotationDeg = ((deg % 360) + 360) % 360
     }
 
     fun requestSnapshot() {
@@ -132,8 +139,13 @@ class FloorplanCameraController(
                 return
             }
 
-            val jpegBytes = imageProxyToJpeg(image, jpegQuality) ?: return
+            val totalRotation = ((image.imageInfo.rotationDegrees + extraRotationDeg) % 360 + 360) % 360
+            val jpegBytes = imageProxyToJpeg(image, jpegQuality, totalRotation) ?: return
             lastSentTimeMs = nowMs
+
+            val uprightW = if (totalRotation == 90 || totalRotation == 270) image.height else image.width
+            val uprightH = if (totalRotation == 90 || totalRotation == 270) image.width else image.height
+            val uprightAspectRatio = (uprightW.toFloat() / uprightH.toFloat()).coerceIn(0.4f, 2.5f)
 
             if (fpsWindowStartMs == 0L) {
                 fpsWindowStartMs = nowMs
@@ -149,7 +161,7 @@ class FloorplanCameraController(
             if (isSnapshot) {
                 onSnapshotCaptured(jpegBytes)
             }
-            onFrameEncoded(jpegBytes, measuredFps)
+            onFrameEncoded(jpegBytes, measuredFps, uprightAspectRatio)
         } catch (e: Exception) {
             onError("Frame encode error: ${e.message}")
         } finally {
@@ -157,14 +169,13 @@ class FloorplanCameraController(
         }
     }
 
-    private fun imageProxyToJpeg(image: ImageProxy, quality: Int): ByteArray? {
+    private fun imageProxyToJpeg(image: ImageProxy, quality: Int, rotation: Int): ByteArray? {
         val nv21 = yuv420ToNv21(image) ?: return null
         val yuvImage = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
         val rawOut = ByteArrayOutputStream()
         yuvImage.compressToJpeg(Rect(0, 0, image.width, image.height), quality, rawOut)
         val rawJpeg = rawOut.toByteArray()
 
-        val rotation = image.imageInfo.rotationDegrees
         if (rotation == 0) {
             return rawJpeg
         }
