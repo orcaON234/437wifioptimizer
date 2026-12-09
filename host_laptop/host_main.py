@@ -1,4 +1,5 @@
 import asyncio
+import csv
 import json
 import os
 import time
@@ -17,10 +18,11 @@ WINDOW_NAME = "Overhead Floorplan Feed"
 
 ROOM_WIDTH_M = 3.0
 ROOM_HEIGHT_M = 2.8
+HEATMAP_LOG_CSV = "heatmap_log.csv"
 
 
 class HostOrchestrator:
-    def __init__(self):
+    def __init__(self, heatmap_log_path: str = HEATMAP_LOG_CSV):
         self.mapper = FloorplanMapper(ROOM_WIDTH_M, ROOM_HEIGHT_M, grid_res_m=0.10)
         self.optimizer = WifiHeatmapOptimizer(self.mapper, idw_power=2.0)
         self.planner = ShortestPathPlanner(self.mapper)
@@ -32,12 +34,15 @@ class HostOrchestrator:
         self.phase = "idle"  # "idle" | "surveying" | "navigating_to_optimal" | "completed"
         self.survey_waypoints = []
         self.active_path = []
+        self.top_placements = []
         self.optimal_spot = None
         self.dwell_until = 0.0
         self.picar_ws = None
         self.should_terminate = False
+        self.heatmap_log_path = heatmap_log_path
 
         os.makedirs("snapshots", exist_ok=True)
+        self._reset_heatmap_csv()
 
     @property
     def survey_active(self) -> bool:
@@ -51,6 +56,26 @@ class HostOrchestrator:
                 ok = self.mapper.calibrate_homography(self.latest_frame)
                 print(f"Floorplan calibration: {'SUCCESS' if ok else 'FAILED'}")
 
+    def _reset_heatmap_csv(self):
+        parent = os.path.dirname(self.heatmap_log_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(self.heatmap_log_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["timestamp", "phase", "x_m", "y_m", "zone", "rssi_dbm"])
+
+    def _record_measurement(self, x_m: float, y_m: float, rssi_dict: dict):
+        if not rssi_dict:
+            return
+        sample = dict(rssi_dict)
+        self.optimizer.add_measurement(x_m, y_m, sample)
+        ts = round(time.time(), 3)
+        with open(self.heatmap_log_path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            for zone, dbm in sorted(sample.items()):
+                writer.writerow([ts, self.phase, round(float(x_m), 3), round(float(y_m), 3), zone, dbm])
+            f.flush()
+
     def _ingest_rssi(self, rssi_dict: dict):
         if not rssi_dict:
             return
@@ -58,16 +83,18 @@ class HostOrchestrator:
         self.last_rssi_time = time.time()
         if "pi_car_1" in self.latest_poses:
             x_m, y_m, _ = self.latest_poses["pi_car_1"]
-            self.optimizer.add_measurement(x_m, y_m, dict(self.latest_rssi))
+            self._record_measurement(x_m, y_m, self.latest_rssi)
 
     async def _start_survey(self):
+        self._reset_heatmap_csv()
         self.survey_waypoints = self.planner.generate_survey_waypoints(spacing_m=0.60)
         self.active_path = []
+        self.top_placements = []
         self.optimal_spot = None
         self.dwell_until = 0.0
         self.phase = "surveying"
         await self.send_picar({"type": "set_mode", "mode": "auto"})
-        print(f"Survey started with {len(self.survey_waypoints)} grid points")
+        print(f"Survey started with {len(self.survey_waypoints)} grid points (tracing to {self.heatmap_log_path})")
 
     async def _stop_and_terminate(self, reason: str):
         self.phase = "completed"
@@ -82,18 +109,15 @@ class HostOrchestrator:
         self.should_terminate = True
 
     async def _begin_drive_to_optimal(self, pose: tuple[float, float, float]):
-        top_spots = self.optimizer.rank_top_locations(top_k=3)
-        print("\n=== TOP 3 RECOMMENDED ROUTER LOCATIONS (MCLP) ===")
-        for spot in top_spots:
-            print(spot)
+        self.top_placements = self.optimizer.rank_top_locations(top_k=3)
 
-        if not top_spots:
+        if not self.top_placements:
             await self._stop_and_terminate("No RSSI samples collected; stopping rover and terminating.")
             return
 
         chosen_spot = None
         chosen_path = []
-        for candidate in top_spots:
+        for candidate in self.top_placements:
             path = self.planner.astar_meters((pose[0], pose[1]), (candidate["x_m"], candidate["y_m"]))
             if path:
                 chosen_spot = candidate
@@ -107,11 +131,7 @@ class HostOrchestrator:
         self.optimal_spot = chosen_spot
         self.active_path = chosen_path
         self.phase = "navigating_to_optimal"
-        print(
-            f"Driving PiCar to optimal router spot #{chosen_spot['rank']}: "
-            f"({chosen_spot['x_m']}, {chosen_spot['y_m']}) m "
-            f"[MCLP coverage={chosen_spot['mclp_coverage_pct']}%]"
-        )
+        print(f"Best router location confirmed: ({chosen_spot['x_m']}, {chosen_spot['y_m']})")
 
         if self.picar_ws is None:
             await self._stop_and_terminate(
@@ -208,7 +228,7 @@ class HostOrchestrator:
         if self.phase == "surveying" and pose is not None:
             if time.time() < self.dwell_until:
                 if self.latest_rssi and (time.time() - self.last_rssi_time < 3.0):
-                    self.optimizer.add_measurement(pose[0], pose[1], dict(self.latest_rssi))
+                    self._record_measurement(pose[0], pose[1], self.latest_rssi)
             elif not self.active_path and self.survey_waypoints:
                 path = self.planner.astar_meters((pose[0], pose[1]), self.survey_waypoints[0])
                 if path:
@@ -221,13 +241,13 @@ class HostOrchestrator:
 
         elif self.phase == "navigating_to_optimal":
             if not self.active_path:
-                spot_str = (
-                    f"({self.optimal_spot['x_m']}, {self.optimal_spot['y_m']}) m"
+                coords = (
+                    f"({self.optimal_spot['x_m']}, {self.optimal_spot['y_m']})"
                     if self.optimal_spot
-                    else "optimal spot"
+                    else "(unknown)"
                 )
                 await self._stop_and_terminate(
-                    f"Arrived at optimal router placement {spot_str}. Rover stopped. Terminating."
+                    f"Best router position confirmed at {coords}. Rover stopped. Terminating."
                 )
                 return
 

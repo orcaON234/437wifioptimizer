@@ -1,8 +1,10 @@
 import asyncio
+import csv
 import json
 import math
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -307,51 +309,62 @@ class TestAndroidPythonProtocolIntegration(unittest.TestCase):
         server.nav.px.stop.assert_called()
 
     def test_host_orchestrator_drives_to_optimal_spot_stops_and_terminates(self):
-        """Verifies survey completion runs MCLP, routes to optimal spot, stops, and terminates."""
-        orch = host_main.HostOrchestrator()
-        orch.mapper = FloorplanMapper(2.0, 2.0, grid_res_m=0.20)
-        orch.optimizer = WifiHeatmapOptimizer(orch.mapper)
-        orch.planner = ShortestPathPlanner(orch.mapper)
+        """Verifies single CSV heatmap trace, top_placements var, optimal drive, and stop/terminate."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = str(Path(tmpdir) / "heatmap_log.csv")
+            orch = host_main.HostOrchestrator(heatmap_log_path=csv_path)
+            orch.mapper = FloorplanMapper(2.0, 2.0, grid_res_m=0.20)
+            orch.optimizer = WifiHeatmapOptimizer(orch.mapper)
+            orch.planner = ShortestPathPlanner(orch.mapper)
 
-        sent_payloads = []
+            sent_payloads = []
 
-        class FakePicarWs:
-            async def send(self, raw):
-                sent_payloads.append(json.loads(raw))
+            class FakePicarWs:
+                async def send(self, raw):
+                    sent_payloads.append(json.loads(raw))
 
-        orch.picar_ws = FakePicarWs()
-        orch.latest_poses = {"pi_car_1": (0.3, 0.3, 0.0)}
-        orch.optimizer.add_measurement(0.3, 0.3, {"desk": -70.0, "couch": -70.0})
-        orch.optimizer.add_measurement(1.7, 1.7, {"desk": -46.0, "couch": -48.0})
+            orch.picar_ws = FakePicarWs()
+            orch.phase = "surveying"
+            orch.latest_poses = {"pi_car_1": (0.3, 0.3, 0.0)}
+            orch._ingest_rssi({"desk": -70.0, "couch": -70.0})
+            orch.latest_poses = {"pi_car_1": (1.7, 1.7, 0.0)}
+            orch._ingest_rssi({"desk": -46.0, "couch": -48.0})
 
-        def run_coro(coro):
-            try:
-                while True:
-                    coro.send(None)
-            except StopIteration:
-                pass
+            def run_coro(coro):
+                try:
+                    while True:
+                        coro.send(None)
+                except StopIteration:
+                    pass
 
-        # Start survey with all waypoints already visited -> transitions to navigating_to_optimal
-        orch.phase = "surveying"
-        orch.survey_waypoints = []
-        orch.active_path = []
-        run_coro(orch.step_navigation_tick())
+            # Complete survey -> MCLP populates top_placements and routes to optimal spot
+            orch.survey_waypoints = []
+            orch.active_path = []
+            run_coro(orch.step_navigation_tick())
 
-        self.assertEqual(orch.phase, "navigating_to_optimal")
-        self.assertIsNotNone(orch.optimal_spot)
-        self.assertGreater(orch.optimal_spot["x_m"], 1.0)
-        self.assertTrue(len(orch.active_path) >= 1)
-        self.assertFalse(orch.should_terminate)
+            self.assertEqual(orch.phase, "navigating_to_optimal")
+            self.assertEqual(len(orch.top_placements), 3)
+            self.assertIsNotNone(orch.optimal_spot)
+            self.assertGreater(orch.optimal_spot["x_m"], 1.0)
+            self.assertTrue(len(orch.active_path) >= 1)
+            self.assertFalse(orch.should_terminate)
 
-        # Simulate reaching the optimal spot (active_path emptied by waypoint_reached)
-        orch.active_path = []
-        run_coro(orch.step_navigation_tick())
+            # Verify single CSV file traced all ongoing samples cleanly
+            with open(csv_path, newline="", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 4)
+            self.assertEqual({r["zone"] for r in rows}, {"desk", "couch"})
+            self.assertEqual(rows[-1]["phase"], "surveying")
 
-        self.assertEqual(orch.phase, "completed")
-        self.assertTrue(orch.should_terminate)
-        msg_types = [p.get("type") for p in sent_payloads]
-        self.assertIn("emergency_stop", msg_types)
-        self.assertIn("set_mode", msg_types)
+            # Simulate reaching the optimal spot (active_path emptied by waypoint_reached)
+            orch.active_path = []
+            run_coro(orch.step_navigation_tick())
+
+            self.assertEqual(orch.phase, "completed")
+            self.assertTrue(orch.should_terminate)
+            msg_types = [p.get("type") for p in sent_payloads]
+            self.assertIn("emergency_stop", msg_types)
+            self.assertIn("set_mode", msg_types)
 
 
 if __name__ == "__main__":
