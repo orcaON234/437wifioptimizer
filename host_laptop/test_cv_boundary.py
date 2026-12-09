@@ -89,12 +89,19 @@ class CvBoundaryTester:
         self.window_ready = False
 
     def _on_mouse_click(self, event, x, y, flags, param):
-        if event == cv2.EVENT_LBUTTONDOWN and len(self.mapper.clicked_corners_px) < 4:
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        if len(self.mapper.clicked_corners_px) < 4:
             self.mapper.clicked_corners_px.append((float(x), float(y)))
             print(f"Corner {len(self.mapper.clicked_corners_px)}/4 set at ({x}, {y})")
             if len(self.mapper.clicked_corners_px) == 4 and self.latest_frame is not None:
                 ok = self.mapper.calibrate_homography(self.latest_frame)
-                print(f"Boundary homography calibration: {'SUCCESS' if ok else 'FAILED'}")
+                print(
+                    f"Boundary homography calibration: {'SUCCESS — now click 5th point on the car!' if ok else 'FAILED'}"
+                )
+        elif not self.mapper.car_hint_set:
+            self.mapper.set_car_hint((float(x), float(y)), self.latest_frame)
+            print(f"5/5 Object hint set at ({x}, {y}) — local tracking active!")
 
     def process_and_render(self, frame: np.ndarray) -> tuple[bool, bool | None]:
         """Runs CV recognition + boundary check on one frame and renders overlay. Returns (quit, in_bound)."""
@@ -113,6 +120,8 @@ class CvBoundaryTester:
             state_label = "IN_BOUNDARY" if in_bound else "OUT_OF_BOUNDARY"
         elif self.mapper.H is None:
             state_label = "CALIBRATE_4_CORNERS"
+        elif not self.mapper.car_hint_set:
+            state_label = "CLICK_5TH_POINT_ON_OBJECT"
         else:
             state_label = "NOT_DETECTED"
 
@@ -128,6 +137,10 @@ class CvBoundaryTester:
         for idx, (cx, cy) in enumerate(self.mapper.clicked_corners_px):
             cv2.circle(vis, (int(cx), int(cy)), 6, (0, 0, 255), -1)
             cv2.putText(vis, f"C{idx}", (int(cx) + 8, int(cy)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+
+        roi_box = self.mapper.get_search_window(vis.shape)
+        if roi_box is not None and self.mapper.car_hint_set:
+            cv2.rectangle(vis, (roi_box[0], roi_box[1]), (roi_box[2], roi_box[3]), (255, 255, 0), 1)
 
         if self.mapper.last_rover_bbox is not None:
             x0, y0, x1, y1 = self.mapper.last_rover_bbox
@@ -158,7 +171,10 @@ class CvBoundaryTester:
             banner = f"OUT OF BOUNDARY | ({pose[0]:.2f}, {pose[1]:.2f}) m | sim={self.mapper.last_match_score:.2f}"
         elif self.mapper.H is None:
             banner_color = (0, 200, 255)
-            banner = f"Click 4 boundary corners TL->TR->BR->BL ({len(self.mapper.clicked_corners_px)}/4)"
+            banner = f"Click 4 boundary corners ({len(self.mapper.clicked_corners_px)}/4), then 5th point on object"
+        elif not self.mapper.car_hint_set:
+            banner_color = (0, 200, 255)
+            banner = "Corners OK — Click 5th point directly on the car/object!"
         else:
             banner_color = (0, 140, 255)
             banner = f"OBJECT NOT DETECTED | max sim={self.mapper.last_match_score:.2f}"
@@ -170,9 +186,13 @@ class CvBoundaryTester:
         if key in (ord("q"), ord("Q")):
             return True, in_bound
         if key in (ord("r"), ord("R")):
-            self.mapper.clicked_corners_px.clear()
-            self.mapper.H = None
-            print("Corners reset — click 4 corners again.")
+            self.mapper.reset_calibration()
+            print("Reset all 5 points — click 4 corners then 5th point on object.")
+        elif key in (ord("h"), ord("H")):
+            self.mapper.car_hint_set = False
+            self.mapper.last_rover_px = None
+            self.mapper.last_rover_bbox = None
+            print("Object hint cleared — click directly on object to re-lock.")
         elif key in (ord("t"), ord("T")):
             roi = cv2.selectROI(WINDOW_NAME, frame, fromCenter=False, showCrosshair=True)
             rx, ry, rw, rh = [int(v) for v in roi]

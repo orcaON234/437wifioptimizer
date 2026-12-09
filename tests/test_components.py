@@ -139,30 +139,48 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
             self.assertTrue(mapper.set_corners_from_pixels([(0, 0), (600, 0), (600, 560), (0, 560)]))
         self.assertEqual(len(mapper._template_bank), 36)  # 4 views * 3 scales * 3 angles
 
-        # High-contrast synthetic textured frame so contrast gate passes cleanly
+        # High-contrast synthetic textured frame with a distant distractor (like a couch cushion)
         frame = np.zeros((560, 600, 3), dtype=np.uint8)
         frame[80:260:2, 100:280] = 255
+        frame[300:480:2, 420:580] = 255  # Far distractor region
 
-        # Below threshold -> returns empty pose
+        # Before 5th click (car_hint_set=False), must NOT lock onto random background objects
+        self.assertEqual(mapper.get_rover_poses(frame), {})
+
+        # 5th click on the car around (150, 140) adds live hint and locks local ROI
+        with patch.object(sys.modules["cv2"], "perspectiveTransform", side_effect=lambda pts, H: np.array([[[0.75, 0.70]]], dtype=np.float32)):
+            mapper.set_car_hint((150.0, 140.0), frame)
+        self.assertTrue(mapper.car_hint_set)
+        self.assertEqual(mapper._base_views[0][0], "car_live")
+
+        # Below threshold -> returns empty pose while preserving hint anchor
         self.assertEqual(mapper.get_rover_poses(frame), {})
         self.assertIsNone(mapper.last_rover_bbox)
+        self.assertIsNotNone(mapper.last_rover_px)
 
-        # High similarity peak at (100, 80) -> detects rover bbox, view, & pose
+        # Match inside local ROI -> detects rover; far distractor outside ROI is ignored
         def fake_match(img, tpl, method):
             res = np.zeros(
                 (max(1, img.shape[0] - tpl.shape[0] + 1), max(1, img.shape[1] - tpl.shape[1] + 1)),
                 dtype=np.float32,
             )
-            if res.shape[0] > 80 and res.shape[1] > 100:
-                res[80, 100] = 0.85
+            if res.shape[0] > 40 and res.shape[1] > 40:
+                res[40, 40] = 0.85
             return res
 
         with patch.object(sys.modules["cv2"], "matchTemplate", side_effect=fake_match):
-            poses = mapper.get_rover_poses(frame)
+            with patch.object(sys.modules["cv2"], "perspectiveTransform", side_effect=lambda pts, H: np.array([[[0.75, 0.70]]], dtype=np.float32)):
+                poses = mapper.get_rover_poses(frame)
         self.assertIn("pi_car_1", poses)
         self.assertIsNotNone(mapper.last_rover_bbox)
         self.assertAlmostEqual(mapper.last_match_score, 0.85, places=2)
-        self.assertIn(mapper.last_matched_view, {"car_right", "car_down", "car_left", "car_up"})
+        self.assertIn(mapper.last_matched_view, {"car_live", "car_right", "car_down", "car_left", "car_up"})
+
+        # Reset clears both 4 corners and 5th car hint
+        mapper.reset_calibration()
+        self.assertFalse(mapper.car_hint_set)
+        self.assertIsNone(mapper.H)
+        self.assertEqual(mapper.get_rover_poses(frame), {})
 
     def test_green_square_crop_and_cv_boundary_tester(self):
         # Verify crop_green_square_kernel isolates the green patch from wood background
@@ -182,6 +200,7 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
 
         frame = np.zeros((320, 340, 3), dtype=np.uint8)
         frame[40:300, 40:320] = (70, 210, 90)  # Contrast across valid test regions
+        tester.mapper.set_car_hint((150.0, 150.0))
 
         def match_at(x, y):
             def _fn(img, tpl, method):
@@ -201,9 +220,9 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
         self.assertFalse(quit_req)
         self.assertIs(in_bound, True)
 
-        # Outside boundary
-        tester.mapper.last_rover_px = None
-        with patch.object(sys.modules["cv2"], "matchTemplate", side_effect=match_at(140, 130)):
+        # Outside boundary (re-seeded near boundary edge)
+        tester.mapper.set_car_hint((280.0, 260.0))
+        with patch.object(sys.modules["cv2"], "matchTemplate", side_effect=match_at(60, 60)):
             with patch.object(sys.modules["cv2"], "perspectiveTransform", side_effect=lambda pt, H: np.array([[[3.25, 2.95]]], dtype=np.float32)):
                 quit_req, in_bound = tester.process_and_render(frame)
         self.assertFalse(quit_req)

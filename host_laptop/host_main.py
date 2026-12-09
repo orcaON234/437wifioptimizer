@@ -55,12 +55,19 @@ class HostOrchestrator:
         return self.phase in ("surveying", "navigating_to_optimal")
 
     def _on_mouse_click(self, event, x, y, flags, param):
-        if event == cv2.EVENT_LBUTTONDOWN and len(self.mapper.clicked_corners_px) < 4:
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        if len(self.mapper.clicked_corners_px) < 4:
             self.mapper.clicked_corners_px.append((float(x), float(y)))
             print(f"Corner {len(self.mapper.clicked_corners_px)}/4 set at ({x}, {y})")
             if len(self.mapper.clicked_corners_px) == 4 and self.latest_frame is not None:
                 ok = self.mapper.calibrate_homography(self.latest_frame)
-                print(f"Floorplan calibration: {'SUCCESS' if ok else 'FAILED'}")
+                print(
+                    f"Floorplan calibration: {'SUCCESS — now click point 5 on the car!' if ok else 'FAILED'}"
+                )
+        elif not self.mapper.car_hint_set:
+            self.mapper.set_car_hint((float(x), float(y)), self.latest_frame)
+            print(f"5/5 Car hint set at ({x}, {y}) — local tracking active!")
 
     def _reset_heatmap_csv(self):
         parent = os.path.dirname(self.heatmap_log_path)
@@ -288,7 +295,7 @@ class HostOrchestrator:
 
                 if action == "calibrate_floorplan" and self.latest_frame is not None:
                     ok = self.mapper.calibrate_homography(self.latest_frame)
-                    print(f"Floorplan calibration: {'SUCCESS' if ok else 'FAILED (click 4 corners first)'}")
+                    print(f"Floorplan calibration: {'SUCCESS' if ok else 'FAILED (click 4 corners + car hint first)'}")
 
                 elif action == "floorplan_snapshot" and self.latest_frame is not None:
                     fname = f"snapshots/floorplan_{int(time.time())}.jpg"
@@ -387,6 +394,17 @@ class HostOrchestrator:
                     cv2.circle(vis, (int(cx), int(cy)), 6, (0, 0, 255), -1)
                     cv2.putText(vis, f"C{idx}", (int(cx) + 8, int(cy)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
 
+                if self.mapper.H is None:
+                    step_hint = f"Click 4 corners ({len(self.mapper.clicked_corners_px)}/4)"
+                elif not self.mapper.car_hint_set:
+                    step_hint = "Click 5th point on CAR"
+                else:
+                    step_hint = f"InBound={self.in_boundary}"
+
+                roi_box = self.mapper.get_search_window(vis.shape)
+                if roi_box is not None and self.mapper.car_hint_set:
+                    cv2.rectangle(vis, (roi_box[0], roi_box[1]), (roi_box[2], roi_box[3]), (255, 255, 0), 1)
+
                 if self.mapper.last_rover_bbox is not None:
                     x0, y0, x1, y1 = self.mapper.last_rover_bbox
                     view_tag = f" {self.mapper.last_matched_view}" if self.mapper.last_matched_view else ""
@@ -409,7 +427,7 @@ class HostOrchestrator:
 
                 status = (
                     f"Phase={self.phase} | PiCar={'OK' if self.picar_ws else 'OFF'} | "
-                    f"H_OK={self.mapper.H is not None} | InBound={self.in_boundary} | "
+                    f"H_OK={self.mapper.H is not None} | {step_hint} | "
                     f"Sim={self.mapper.last_match_score:.2f} | "
                     f"Pose={tuple(round(v, 2) for v in pose) if pose else None} | "
                     f"Samples={len(self.optimizer.samples)}"
@@ -422,9 +440,14 @@ class HostOrchestrator:
                     self.should_terminate = True
                     break
                 elif key in (ord("r"), ord("R")):
-                    self.mapper.clicked_corners_px.clear()
-                    self.mapper.H = None
-                    print("Corners reset — click 4 corners again.")
+                    self.mapper.reset_calibration()
+                    self.in_boundary = None
+                    print("Reset all 5 points — click 4 corners then 5th point on car.")
+                elif key in (ord("h"), ord("H")):
+                    self.mapper.car_hint_set = False
+                    self.mapper.last_rover_px = None
+                    self.mapper.last_rover_bbox = None
+                    print("Car hint cleared — click directly on the car to re-lock.")
                 elif key in (ord("t"), ord("T")):
                     roi = cv2.selectROI(WINDOW_NAME, self.latest_frame, fromCenter=False, showCrosshair=True)
                     rx, ry, rw, rh = [int(v) for v in roi]
