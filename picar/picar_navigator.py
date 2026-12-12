@@ -1,4 +1,5 @@
 import math
+import time
 from picarx import Picarx
 
 
@@ -9,7 +10,7 @@ class PiCarNavigator:
         goal_tolerance_m: float = 0.35,
         room_width_m: float = 3.0,
         room_height_m: float = 2.8,
-        boundary_margin_m: float = 0.20,
+        boundary_margin_m: float = 0.30,
     ):
         self.px = Picarx()
         self.speed = drive_speed
@@ -18,18 +19,21 @@ class PiCarNavigator:
         self.room_height_m = room_height_m
         self.boundary_margin_m = boundary_margin_m
         self.last_drive_dir = 0  # 1 = forward, -1 = backward, 0 = stopped
+        self._last_dir_switch = 0.0
+        self._recover_until = 0.0
+        self._recover_dir = 0
         self.px.set_dir_servo_angle(0)
 
     @staticmethod
     def _wrap_angle(angle_rad: float) -> float:
         return (angle_rad + math.pi) % (2 * math.pi) - math.pi
 
-    def _in_safe_box(self, x: float, y: float) -> bool:
-        m = self.boundary_margin_m
+    def _in_safe_box(self, x: float, y: float, margin: float | None = None) -> bool:
+        m = self.boundary_margin_m if margin is None else margin
         return (m <= x <= self.room_width_m - m) and (m <= y <= self.room_height_m - m)
 
-    def _dist_outside_box(self, x: float, y: float) -> float:
-        m = self.boundary_margin_m
+    def _dist_outside_box(self, x: float, y: float, margin: float | None = None) -> float:
+        m = self.boundary_margin_m if margin is None else margin
         dx = max(0.0, m - x, x - (self.room_width_m - m))
         dy = max(0.0, m - y, y - (self.room_height_m - m))
         return math.hypot(dx, dy)
@@ -42,8 +46,9 @@ class PiCarNavigator:
     ) -> bool:
         """
         Executes one control tick toward target_xy using Ackermann steering on PiCar-X.
-        Reverses instead of U-turning when the target is behind the car, and stays inside room bounds.
+        Uses forward or reverse whichever is more convenient, with committed boundary recovery.
         """
+        now = time.monotonic()
         cx, cy, heading = current_pose
         tx, ty = target_xy
         dist = math.hypot(tx - cx, ty - cy)
@@ -60,19 +65,36 @@ class PiCarNavigator:
             self.px.stop()
             return False
 
+        center_x, center_y = self.room_width_m * 0.5, self.room_height_m * 0.5
+        lookahead_m = 0.45
+
+        # 1. Continue committed boundary recovery until timer expires AND car is safely inside
+        if now < self._recover_until and self._recover_dir != 0:
+            if self._in_safe_box(cx, cy, margin=self.boundary_margin_m + 0.15):
+                self._recover_until = 0.0
+                self._recover_dir = 0
+            else:
+                drive_dir = self._recover_dir
+                tx, ty = center_x, center_y
+                desired_heading = math.atan2(ty - cy, tx - cx)
+                heading_error = self._wrap_angle(desired_heading - heading)
+                return self._apply_drive(drive_dir, heading, desired_heading, heading_error, now)
+
+        # 2. Normal forward vs. reverse selection (with hysteresis + 0.6s hold to avoid heading flips)
         desired_heading = math.atan2(ty - cy, tx - cx)
         heading_error = self._wrap_angle(desired_heading - heading)
 
-        # 1. Choose forward vs. reverse with hysteresis so it reverses instead of U-turning
         if self.last_drive_dir == -1:
-            use_reverse = abs(heading_error) > math.radians(80)
+            want_reverse = abs(heading_error) > math.radians(75)
         else:
-            use_reverse = abs(heading_error) > math.radians(100)
+            want_reverse = abs(heading_error) > math.radians(105)
 
-        drive_dir = -1 if use_reverse else 1
+        drive_dir = -1 if want_reverse else 1
+        if self.last_drive_dir != 0 and drive_dir != self.last_drive_dir:
+            if (now - self._last_dir_switch) < 0.6:
+                drive_dir = self.last_drive_dir
 
-        # 2. Boundary guardrail: if the chosen direction moves outside (or further outside) the safe box, flip direction
-        lookahead_m = 0.25
+        # 3. Boundary guardrail: if lookahead exits (or moves further outside) the safe box, latch recovery
         move_heading = heading if drive_dir == 1 else heading + math.pi
         next_x = cx + lookahead_m * math.cos(move_heading)
         next_y = cy + lookahead_m * math.sin(move_heading)
@@ -81,22 +103,35 @@ class PiCarNavigator:
         next_out = self._dist_outside_box(next_x, next_y)
 
         if not self._in_safe_box(next_x, next_y) and next_out >= cur_out:
-            # Test the opposite direction; if it brings the car back inside, use it
             alt_dir = -drive_dir
             alt_heading = heading if alt_dir == 1 else heading + math.pi
             alt_x = cx + lookahead_m * math.cos(alt_heading)
             alt_y = cy + lookahead_m * math.sin(alt_heading)
+
             if self._dist_outside_box(alt_x, alt_y) < next_out:
                 drive_dir = alt_dir
-                # Aim back toward the room center while recovering from the edge
-                tx, ty = self.room_width_m * 0.5, self.room_height_m * 0.5
+                self._recover_dir = alt_dir
+                self._recover_until = now + 0.9
+                tx, ty = center_x, center_y
                 desired_heading = math.atan2(ty - cy, tx - cx)
                 heading_error = self._wrap_angle(desired_heading - heading)
             else:
                 self.stop()
                 return False
 
-        # 3. Compute steering angle for the chosen direction (OpenCV Y-down coordinates)
+        return self._apply_drive(drive_dir, heading, desired_heading, heading_error, now)
+
+    def _apply_drive(
+        self,
+        drive_dir: int,
+        heading: float,
+        desired_heading: float,
+        heading_error: float,
+        now: float,
+    ) -> bool:
+        if drive_dir != self.last_drive_dir:
+            self._last_dir_switch = now
+
         if drive_dir == -1:
             rev_error = self._wrap_angle(desired_heading - (heading + math.pi))
             steer_deg = max(-30, min(30, -math.degrees(rev_error) * 0.85))
@@ -113,5 +148,7 @@ class PiCarNavigator:
 
     def stop(self):
         self.last_drive_dir = 0
+        self._recover_until = 0.0
+        self._recover_dir = 0
         self.px.stop()
         self.px.set_dir_servo_angle(0)

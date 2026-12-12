@@ -189,7 +189,7 @@ class HostOrchestrator:
             self.survey_waypoints = self.planner.generate_survey_waypoints(spacing_m=0.60)
         else:
             self.survey_waypoints = self.planner.generate_corner_survey_waypoints(
-                margin_m=0.35, include_center=True, start_xy=start_xy
+                margin_m=0.50, include_center=True, start_xy=start_xy
             )
         self.paused_from_phase = None
         self.active_path = []
