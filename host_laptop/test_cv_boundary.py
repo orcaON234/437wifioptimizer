@@ -163,12 +163,19 @@ class CvBoundaryTester:
             cv2.line(vis, (rx - 10, ry), (rx + 10, ry), dot_color, 2)
             cv2.line(vis, (rx, ry - 10), (rx, ry + 10), dot_color, 2)
 
+        jump_tag = " [JUMP_REJ]" if self.mapper.last_jump_rejected else ""
         if in_bound is True:
             banner_color = (0, 220, 0)
-            banner = f"IN BOUNDARY | ({pose[0]:.2f}, {pose[1]:.2f}) m | sim={self.mapper.last_match_score:.2f}"
+            banner = (
+                f"IN BOUNDARY | ({pose[0]:.2f}, {pose[1]:.2f}) m | "
+                f"sim={self.mapper.last_match_score:.2f} (C:{self.mapper.last_color_score:.2f} T:{self.mapper.last_template_score:.2f})"
+            )
         elif in_bound is False:
             banner_color = (0, 0, 255)
-            banner = f"OUT OF BOUNDARY | ({pose[0]:.2f}, {pose[1]:.2f}) m | sim={self.mapper.last_match_score:.2f}"
+            banner = (
+                f"OUT OF BOUNDARY | ({pose[0]:.2f}, {pose[1]:.2f}) m | "
+                f"sim={self.mapper.last_match_score:.2f} (C:{self.mapper.last_color_score:.2f} T:{self.mapper.last_template_score:.2f})"
+            )
         elif self.mapper.H is None:
             banner_color = (0, 200, 255)
             banner = f"Click 4 boundary corners ({len(self.mapper.clicked_corners_px)}/4), then 5th point on object"
@@ -177,7 +184,7 @@ class CvBoundaryTester:
             banner = "Corners OK — Click 5th point directly on the car/object!"
         else:
             banner_color = (0, 140, 255)
-            banner = f"OBJECT NOT DETECTED | max sim={self.mapper.last_match_score:.2f}"
+            banner = f"OBJECT NOT DETECTED | max sim={self.mapper.last_match_score:.2f}{jump_tag}"
 
         cv2.putText(vis, banner, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, banner_color, 2)
         cv2.imshow(WINDOW_NAME, vis)

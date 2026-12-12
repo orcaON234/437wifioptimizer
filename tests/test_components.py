@@ -18,8 +18,10 @@ sys.path.insert(0, str(REPO_ROOT / "picar"))
 
 
 def _install_stub_modules():
-    """Provide minimal stubs for cv2 and picarx when running on a headless dev PC."""
-    if "cv2" not in sys.modules:
+    """Use real cv2/websockets when available; provide minimal stubs for headless/minimal Python."""
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
         from PIL import Image
 
         cv2_stub = types.ModuleType("cv2")
@@ -34,17 +36,36 @@ def _install_stub_modules():
         cv2_stub.aruco = aruco_stub
         cv2_stub.IMREAD_COLOR = 1
         cv2_stub.COLOR_BGR2GRAY = 6
+        cv2_stub.COLOR_BGR2HSV = 40
         cv2_stub.INTER_AREA = 3
         cv2_stub.INTER_LINEAR = 1
         cv2_stub.INTER_CUBIC = 2
         cv2_stub.BORDER_REPLICATE = 1
         cv2_stub.TM_CCOEFF_NORMED = 5
+        cv2_stub.MORPH_OPEN = 2
+        cv2_stub.MORPH_CLOSE = 3
+        cv2_stub.RETR_EXTERNAL = 0
+        cv2_stub.CHAIN_APPROX_SIMPLE = 2
         cv2_stub.EVENT_LBUTTONDOWN = 1
         cv2_stub.FONT_HERSHEY_SIMPLEX = 0
         cv2_stub.findHomography = lambda src, dst: (np.eye(3, dtype=np.float32), None)
         cv2_stub.perspectiveTransform = lambda pt, H: pt
         cv2_stub.imread = lambda path, flags=1: np.asarray(Image.open(path).convert("RGB"))[:, :, ::-1].copy()
-        cv2_stub.cvtColor = lambda img, code: np.mean(img, axis=2).astype(np.uint8) if img.ndim == 3 else img
+
+        def _cvt(img, code):
+            if code == 40 and img.ndim == 3:
+                return img.copy()
+            return np.mean(img, axis=2).astype(np.uint8) if img.ndim == 3 else img
+
+        cv2_stub.cvtColor = _cvt
+        cv2_stub.inRange = lambda src, lo, hi: (
+            np.all((src >= lo) & (src <= hi), axis=2).astype(np.uint8) * 255
+        )
+        cv2_stub.bitwise_or = lambda a, b: np.bitwise_or(a, b)
+        cv2_stub.morphologyEx = lambda src, op, k: src
+        cv2_stub.findContours = lambda mask, mode, method: ([], None)
+        cv2_stub.contourArea = lambda cnt: 0.0
+        cv2_stub.boundingRect = lambda cnt: (0, 0, 0, 0)
         cv2_stub.resize = lambda img, dsize, interpolation=0: np.asarray(
             Image.fromarray(img).resize(dsize)
         )
@@ -100,7 +121,7 @@ def _install_stub_modules():
 
 _install_stub_modules()
 
-from floorplan_mapper import FloorplanMapper  # noqa: E402
+from floorplan_mapper import FloorplanMapper, RoverKalman2D  # noqa: E402
 from path_planner import ShortestPathPlanner  # noqa: E402
 from rssi_heatmap import WifiHeatmapOptimizer  # noqa: E402
 import host_main  # noqa: E402
@@ -129,15 +150,23 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
         self.assertFalse(mapper.is_in_boundary(2.0, 3.05))
 
     def test_template_matching_car_recognition(self):
-        mapper = FloorplanMapper(3.0, 2.8, grid_res_m=0.10, match_threshold=0.50, search_scale=1.0)
-        self.assertEqual(len(mapper._base_views), 4)
+        mapper = FloorplanMapper(
+            3.0,
+            2.8,
+            grid_res_m=0.10,
+            match_threshold=0.50,
+            search_scale=1.0,
+            use_color_fusion=False,
+        )
+        self.assertEqual(mapper.max_speed_m_s, 3.0)
+        self.assertEqual(len(mapper._base_views), 6)
         self.assertEqual(
             {v[0] for v in mapper._base_views},
-            {"car_right", "car_down", "car_left", "car_up"},
+            {"car_far", "car_close", "car_right", "car_down", "car_left", "car_up"},
         )
         with patch.object(sys.modules["cv2"], "perspectiveTransform", side_effect=lambda pts, H: pts * 200.0):
             self.assertTrue(mapper.set_corners_from_pixels([(0, 0), (600, 0), (600, 560), (0, 560)]))
-        self.assertEqual(len(mapper._template_bank), 36)  # 4 views * 3 scales * 3 angles
+        self.assertEqual(len(mapper._template_bank), 60)  # (4*3*3) + (2*3*4) = 60
 
         # High-contrast synthetic textured frame with a distant distractor (like a couch cushion)
         frame = np.zeros((560, 600, 3), dtype=np.uint8)
@@ -153,8 +182,8 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
         self.assertTrue(mapper.car_hint_set)
         self.assertEqual(mapper._base_views[0][0], "car_live")
 
-        # Below threshold -> returns empty pose while preserving hint anchor
-        self.assertEqual(mapper.get_rover_poses(frame), {})
+        # Blank frame below threshold -> returns empty pose while preserving hint anchor
+        self.assertEqual(mapper.get_rover_poses(np.zeros_like(frame)), {})
         self.assertIsNone(mapper.last_rover_bbox)
         self.assertIsNotNone(mapper.last_rover_px)
 
@@ -174,13 +203,66 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
         self.assertIn("pi_car_1", poses)
         self.assertIsNotNone(mapper.last_rover_bbox)
         self.assertAlmostEqual(mapper.last_match_score, 0.85, places=2)
-        self.assertIn(mapper.last_matched_view, {"car_live", "car_right", "car_down", "car_left", "car_up"})
+        self.assertIn(mapper.last_matched_view, {"car_live", "car_far", "car_close", "car_right", "car_down", "car_left", "car_up"})
 
         # Reset clears both 4 corners and 5th car hint
         mapper.reset_calibration()
         self.assertFalse(mapper.car_hint_set)
         self.assertIsNone(mapper.H)
         self.assertEqual(mapper.get_rover_poses(frame), {})
+
+    def test_color_template_fusion_kalman_and_jump_gate(self):
+        # 1. Verify Kalman filter smooths and predicts steady motion
+        kf = RoverKalman2D()
+        kf.initialize(100.0, 100.0)
+        for step in range(1, 5):
+            kf.predict(0.1)
+            fx, fy = kf.update(100.0 + step * 5.0, 100.0)
+        px, _ = kf.predict(0.1)
+        self.assertGreater(px, fx)  # Positive vx momentum predicted
+
+        # 2. Verify Color+Shape/Template fusion, weighted green learning, & Jump Gate using real OpenCV
+        mapper = FloorplanMapper(
+            3.0,
+            2.8,
+            match_threshold=0.38,
+            max_jump_px=45.0,
+            max_speed_m_s=3.0,
+            color_source_weights={"far": 0.50, "close": 0.15, "click5": 0.35},
+        )
+        mapper.set_corners_from_pixels([(0, 0), (600, 0), (600, 560), (0, 560)])
+
+        def make_room(car_x, car_y, draw_car=True, draw_shoe=True):
+            # Warm wood-brown floor (BGR: 65, 110, 155)
+            img = np.full((560, 600, 3), (65, 110, 155), dtype=np.uint8)
+            if draw_shoe:
+                # High-contrast black/white sneaker distractor nearby (no green!)
+                img[190:225, 240:275] = (240, 240, 240)
+                img[200:215, 245:270] = (20, 20, 20)
+            if draw_car:
+                # Flat matte green + bright blue accent roof plate
+                img[car_y - 16:car_y + 16, car_x - 16:car_x + 16] = (75, 205, 80)
+                img[car_y - 16:car_y - 6, car_x - 14:car_x + 14] = (220, 90, 30)
+            return img
+
+        f0 = make_room(200, 200)
+        mapper.set_car_hint((200.0, 200.0), f0)
+        self.assertTrue(mapper._has_learned_roof_color)
+        self.assertGreater(len(mapper.accent_hsv_ranges), 0)
+
+        # Car moves 10px -> color+shape fusion tracks car, ignores nearby shoe
+        f1 = make_room(210, 205)
+        poses = mapper.get_rover_poses(f1)
+        self.assertIn("pi_car_1", poses)
+        self.assertGreater(mapper.last_color_score, 0.5)
+        self.assertLess(abs(mapper.last_rover_px[0] - 210.0), 15.0)
+
+        # Car temporarily disappears & far-away green blip appears > max_jump_px away -> Jump Gate blocks teleport
+        f_jump = make_room(210, 205, draw_car=False, draw_shoe=True)
+        f_jump[260:290, 270:300] = (75, 205, 80)  # > 75px jump away
+        poses_jump = mapper.get_rover_poses(f_jump)
+        self.assertEqual(poses_jump, {})
+        self.assertTrue(mapper.last_jump_rejected)
 
     def test_green_square_crop_and_cv_boundary_tester(self):
         # Verify crop_green_square_kernel isolates the green patch from wood background

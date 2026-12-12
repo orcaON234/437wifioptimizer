@@ -425,10 +425,11 @@ class HostOrchestrator:
                     cv2.line(vis, (rx - 10, ry), (rx + 10, ry), dot_color, 2)
                     cv2.line(vis, (rx, ry - 10), (rx, ry + 10), dot_color, 2)
 
+                jump_tag = " JUMP_REJ!" if self.mapper.last_jump_rejected else ""
                 status = (
                     f"Phase={self.phase} | PiCar={'OK' if self.picar_ws else 'OFF'} | "
                     f"H_OK={self.mapper.H is not None} | {step_hint} | "
-                    f"Sim={self.mapper.last_match_score:.2f} | "
+                    f"Sim={self.mapper.last_match_score:.2f}(C:{self.mapper.last_color_score:.2f},T:{self.mapper.last_template_score:.2f}){jump_tag} | "
                     f"Pose={tuple(round(v, 2) for v in pose) if pose else None} | "
                     f"Samples={len(self.optimizer.samples)}"
                 )
