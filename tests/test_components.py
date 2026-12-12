@@ -356,6 +356,56 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
             r, c = mapper.meters_to_grid(x, y)
             self.assertEqual(mapper.occupancy_grid[r, c], 0)
 
+        # Ordering from start_xy starts at nearest corner (bottom-right-ish edge)
+        wps_near_tr = planner.generate_corner_survey_waypoints(
+            margin_m=0.35, include_center=True, start_xy=(2.9, 0.4)
+        )
+        self.assertEqual(len(wps_near_tr), 5)
+        self.assertGreater(wps_near_tr[0][0], 2.0)
+        self.assertLess(wps_near_tr[0][1], 1.0)
+
+    def test_order_corners_clockwise_and_reverse_heading(self):
+        # Counter-clockwise user clicks: TL -> BL -> BR -> TR
+        ccw = [(100.0, 80.0), (90.0, 380.0), (420.0, 390.0), (410.0, 90.0)]
+        ordered = FloorplanMapper.order_corners_clockwise(ccw)
+        # Expected clockwise: TL, TR, BR, BL
+        self.assertEqual(ordered, [(100.0, 80.0), (410.0, 90.0), (420.0, 390.0), (90.0, 380.0)])
+
+        mapper = FloorplanMapper(3.0, 2.8, grid_res_m=0.10)
+        mapper.set_corners_from_pixels([(0.0, 0.0), (0.0, 280.0), (300.0, 280.0), (300.0, 0.0)])
+        mapper.set_car_hint((150.0, 140.0))
+        # Verify forward mapping is un-mirrored: pixel (300, 0) maps to (3.0, 0.0)
+        pt = np.array([[[300.0, 0.0]]], dtype=np.float32)
+        import cv2
+        world = cv2.perspectiveTransform(pt, mapper.H)[0][0]
+        self.assertAlmostEqual(float(world[0]), 3.0, places=3)
+        self.assertAlmostEqual(float(world[1]), 0.0, places=3)
+
+        # Verify is_reversing keeps forward orientation instead of flipping 180 deg
+        frame = np.zeros((280, 300, 3), dtype=np.uint8)
+        frame[120:160, 130:170] = (60, 200, 70)
+        mapper.prev_xy = (1.5, 1.4)
+        mapper.last_heading = 0.0
+        if not mapper._template_bank:
+            mapper._template_bank = [("dummy", 1.0, 0.0, 0.0, np.zeros((16, 16, 3), dtype=np.uint8), 0.5, False)]
+        with patch.object(
+            mapper,
+            "_match_in_region",
+            return_value=(0.9, 0.9, 0.9, 80, 120, 40, 40, 0.0, "top", 0.5),
+        ):
+            poses_rev = mapper.get_rover_poses(frame, is_reversing=True)
+        # Moving -X while reversing must preserve forward heading near 0, not ~pi
+        self.assertLess(abs(poses_rev["pi_car_1"][2]), math.pi / 4)
+
+        # Verify HostOrchestrator._plan_leg trims redundant start cell
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orch = host_main.HostOrchestrator(heatmap_log_path=str(Path(tmpdir) / "test.csv"))
+            orch.mapper = FloorplanMapper(3.0, 2.8, grid_res_m=0.10)
+            orch.planner = ShortestPathPlanner(orch.mapper)
+            leg = orch._plan_leg((0.35, 0.35), (2.5, 0.35))
+            self.assertTrue(len(leg) >= 1)
+            self.assertGreater(math.hypot(leg[0][0] - 0.35, leg[0][1] - 0.35), 0.12)
+
 
 class TestWifiHeatmapOptimizer(unittest.TestCase):
     def test_empty_samples_and_empty_dict_ignored(self):
@@ -426,25 +476,35 @@ class TestPiCarNavigatorAndRssiDaemon(unittest.TestCase):
     def test_navigator_goal_ultrasonic_forward_and_reverse(self):
         nav = PiCarNavigator(drive_speed=35, goal_tolerance_m=0.12)
 
-        # Goal reached
+        # Goal reached resets drive_dir
         self.assertTrue(nav.step_toward_waypoint((1.0, 1.0, 0.0), (1.05, 1.02)))
         nav.px.stop.assert_called()
         nav.px.set_dir_servo_angle.assert_called_with(0)
+        self.assertEqual(nav.last_drive_dir, 0)
 
         # Ultrasonic obstacle < 20 cm stops rover
         nav.px.stop.reset_mock()
         nav.px.ultrasonic.read.return_value = 12.0
         self.assertFalse(nav.step_toward_waypoint((0.0, 0.0, 0.0), (1.0, 0.0)))
         nav.px.stop.assert_called_once()
+        self.assertEqual(nav.last_drive_dir, 0)
 
         # Clear path ahead -> forward
         nav.px.ultrasonic.read.return_value = 120.0
         self.assertFalse(nav.step_toward_waypoint((0.0, 0.0, 0.0), (1.0, 0.2)))
         nav.px.forward.assert_called_with(35)
+        self.assertEqual(nav.last_drive_dir, 1)
 
-        # Target behind (> 105 deg) -> backward
+        # Far target behind (>= 0.70m) -> turns forward instead of reversing
+        nav.px.forward.reset_mock()
         self.assertFalse(nav.step_toward_waypoint((0.0, 0.0, 0.0), (-1.0, 0.1)))
+        nav.px.forward.assert_called_with(35)
+        self.assertEqual(nav.last_drive_dir, 1)
+
+        # Close target directly behind (< 0.70m and > 130 deg) -> backward
+        self.assertFalse(nav.step_toward_waypoint((0.0, 0.0, 0.0), (-0.4, 0.05)))
         nav.px.backward.assert_called_with(35)
+        self.assertEqual(nav.last_drive_dir, -1)
 
     def test_poll_iw_stations_parsing_and_error(self):
         sample_iw = (

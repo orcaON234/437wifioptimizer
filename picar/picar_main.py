@@ -128,6 +128,7 @@ class PiCarServer:
             telemetry = json.dumps({
                 "type": "picar_telemetry",
                 "mode": self.mode,
+                "drive_dir": self.nav.last_drive_dir,
                 "ultrasonic_cm": ultrasonic_cm,
                 "waypoint_reached": reached,
                 "reached_target": reached_target,

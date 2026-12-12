@@ -31,6 +31,7 @@ class HostOrchestrator:
         self.latest_poses = {}
         self.latest_rssi = {}
         self.latest_ultrasonic_cm = None
+        self.latest_drive_dir = 0
         self.last_rssi_time = 0.0
         self.in_boundary = None
         self.phase = "idle"  # "idle" | "surveying" | "navigating_to_optimal" | "completed"
@@ -169,13 +170,22 @@ class HostOrchestrator:
         if "pi_car_1" in self.latest_poses:
             self._record_measurement(self.latest_poses["pi_car_1"], self.latest_rssi)
 
+    def _plan_leg(self, start_xy: tuple[float, float], goal_xy: tuple[float, float]) -> list[tuple[float, float]]:
+        """Plans A* waypoints and drops the current cell if the rover is already inside it."""
+        path = self.planner.astar_meters(start_xy, goal_xy)
+        if len(path) > 1 and np.hypot(path[0][0] - start_xy[0], path[0][1] - start_xy[1]) <= 0.12:
+            path.pop(0)
+        return path
+
     async def _start_survey(self, mode: str = "corners"):
         self._reset_heatmap_csv()
+        pose = self.latest_poses.get("pi_car_1")
+        start_xy = (pose[0], pose[1]) if pose is not None else None
         if mode == "grid":
             self.survey_waypoints = self.planner.generate_survey_waypoints(spacing_m=0.60)
         else:
             self.survey_waypoints = self.planner.generate_corner_survey_waypoints(
-                margin_m=0.35, include_center=True
+                margin_m=0.35, include_center=True, start_xy=start_xy
             )
         self.active_path = []
         self.top_placements = []
@@ -184,7 +194,7 @@ class HostOrchestrator:
         self.waypoint_started_at = 0.0
         self.phase = "surveying"
         await self.send_picar({"type": "set_mode", "mode": "auto"})
-        print(f"Survey started ({mode}) with {len(self.survey_waypoints)} points (tracing to {self.heatmap_log_path})")
+        print(f"Survey started ({mode}) with {len(self.survey_waypoints)} points: {self.survey_waypoints}")
         if self.mapper.H is None:
             print("WARNING: Homography not calibrated (click 4 corners in the OpenCV window first).")
         if "pi_car_1" not in self.latest_poses:
@@ -214,7 +224,7 @@ class HostOrchestrator:
         chosen_spot = None
         chosen_path = []
         for candidate in self.top_placements:
-            path = self.planner.astar_meters((pose[0], pose[1]), (candidate["x_m"], candidate["y_m"]))
+            path = self._plan_leg((pose[0], pose[1]), (candidate["x_m"], candidate["y_m"]))
             if path:
                 chosen_spot = candidate
                 chosen_path = path
@@ -248,6 +258,8 @@ class HostOrchestrator:
 
                         if data.get("ultrasonic_cm") is not None:
                             self.latest_ultrasonic_cm = float(data["ultrasonic_cm"])
+                        if data.get("drive_dir") is not None:
+                            self.latest_drive_dir = int(data["drive_dir"])
 
                         if data.get("rssi_dbm"):
                             self._ingest_rssi(data["rssi_dbm"])
@@ -286,7 +298,9 @@ class HostOrchestrator:
                     frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                     if frame is not None:
                         self.latest_frame = frame
-                        self.latest_poses = self.mapper.get_rover_poses(frame)
+                        self.latest_poses = self.mapper.get_rover_poses(
+                            frame, is_reversing=(self.latest_drive_dir == -1)
+                        )
                         self._update_boundary_state(self.latest_poses.get("pi_car_1"))
                     continue
 
@@ -337,7 +351,7 @@ class HostOrchestrator:
                 self.waypoint_started_at = 0.0
                 print(f"Waypoint timed out / blocked — skipping {skipped}")
             elif not self.active_path and self.survey_waypoints:
-                path = self.planner.astar_meters((pose[0], pose[1]), self.survey_waypoints[0])
+                path = self._plan_leg((pose[0], pose[1]), self.survey_waypoints[0])
                 if path:
                     self.active_path = path
                     self.waypoint_started_at = time.time()
@@ -424,6 +438,19 @@ class HostOrchestrator:
                     cv2.circle(vis, (rx, ry), 6, dot_color, -1)
                     cv2.line(vis, (rx - 10, ry), (rx + 10, ry), dot_color, 2)
                     cv2.line(vis, (rx, ry - 10), (rx, ry + 10), dot_color, 2)
+
+                if self.mapper.H is not None and self.active_path:
+                    try:
+                        H_inv = np.linalg.inv(self.mapper.H)
+                        tx_m, ty_m = self.active_path[0]
+                        t_px = cv2.perspectiveTransform(
+                            np.array([[[tx_m, ty_m]]], dtype=np.float32), H_inv
+                        )[0][0]
+                        tx_px, ty_px = int(round(t_px[0])), int(round(t_px[1]))
+                        cv2.circle(vis, (tx_px, ty_px), 8, (255, 160, 0), 2)
+                        cv2.putText(vis, "TGT", (tx_px + 8, ty_px), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 160, 0), 2)
+                    except Exception:
+                        pass
 
                 jump_tag = " JUMP_REJ!" if self.mapper.last_jump_rejected else ""
                 status = (

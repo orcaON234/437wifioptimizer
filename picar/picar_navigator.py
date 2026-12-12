@@ -7,6 +7,7 @@ class PiCarNavigator:
         self.px = Picarx()
         self.speed = drive_speed
         self.tol = goal_tolerance_m
+        self.last_drive_dir = 0  # 1 = forward, -1 = backward, 0 = stopped
         self.px.set_dir_servo_angle(0)
 
     @staticmethod
@@ -28,14 +29,14 @@ class PiCarNavigator:
         dist = math.hypot(tx - cx, ty - cy)
 
         if dist <= self.tol:
-            self.px.stop()
-            self.px.set_dir_servo_angle(0)
+            self.stop()
             return True
 
         if ultrasonic_cm is None:
             ultrasonic_cm = self.px.ultrasonic.read()
 
         if 0 < ultrasonic_cm < 20:
+            self.last_drive_dir = 0
             self.px.stop()
             return False
 
@@ -44,14 +45,18 @@ class PiCarNavigator:
 
         steer_deg = max(-30, min(30, math.degrees(heading_error) * 0.85))
 
-        if abs(heading_error) > math.radians(105):
+        # Only reverse for nearby targets sharply behind the car; otherwise turn forward
+        if abs(heading_error) > math.radians(130) and dist < 0.70:
+            self.last_drive_dir = -1
             self.px.set_dir_servo_angle(-steer_deg)
             self.px.backward(self.speed)
         else:
+            self.last_drive_dir = 1
             self.px.set_dir_servo_angle(steer_deg)
             self.px.forward(self.speed)
         return False
 
     def stop(self):
+        self.last_drive_dir = 0
         self.px.stop()
         self.px.set_dir_servo_angle(0)

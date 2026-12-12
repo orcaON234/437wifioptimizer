@@ -483,20 +483,37 @@ class FloorplanMapper:
                     heading_rad = float((base_heading - np.deg2rad(deg) + np.pi) % (2 * np.pi) - np.pi)
                     self._template_bank.append((rot_tpl, tpl_std, heading_rad, view_name, center_y_frac))
 
+    @staticmethod
+    def order_corners_clockwise(pts_px: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        """
+        Orders 4 quadrilateral corners into canonical [Top-Left, Top-Right, Bottom-Right, Bottom-Left]
+        so homography H never mirrors/inverts steering regardless of click order.
+        """
+        pts = [(float(x), float(y)) for x, y in pts_px]
+        cx = sum(p[0] for p in pts) / 4.0
+        cy = sum(p[1] for p in pts) / 4.0
+        # Sort clockwise in image coords (+x right, +y down)
+        cw = sorted(pts, key=lambda p: float(np.arctan2(p[1] - cy, p[0] - cx)))
+        # Rotate so the Top-Left corner (smallest x + y) is first
+        tl_idx = min(range(4), key=lambda i: cw[i][0] + cw[i][1])
+        return cw[tl_idx:] + cw[:tl_idx]
+
     def set_corners_from_pixels(self, pts_px: list[tuple[float, float]]) -> bool:
         """
-        Computes homography from 4 clicked/configured pixel points ordered:
-        [Top-Left, Top-Right, Bottom-Right, Bottom-Left].
+        Computes homography from 4 clicked/configured pixel points, automatically
+        ordered [Top-Left, Top-Right, Bottom-Right, Bottom-Left].
         """
         if len(pts_px) != 4:
             return False
+        ordered = self.order_corners_clockwise(pts_px)
+        self.clicked_corners_px = list(ordered)
         world_pts = np.array([
             [0.0, 0.0],
             [self.width_m, 0.0],
             [self.width_m, self.height_m],
             [0.0, self.height_m],
         ], dtype=np.float32)
-        self.H, _ = cv2.findHomography(np.array(pts_px, dtype=np.float32), world_pts)
+        self.H, _ = cv2.findHomography(np.array(ordered, dtype=np.float32), world_pts)
         if self.H is not None:
             self._rebuild_template_bank()
         return self.H is not None
@@ -693,7 +710,7 @@ class FloorplanMapper:
         self.last_jump_rejected = jump_rejected_any and (best is None or best[0] < self.match_threshold)
         return best
 
-    def get_rover_poses(self, frame: np.ndarray) -> dict:
+    def get_rover_poses(self, frame: np.ndarray, is_reversing: bool = False) -> dict:
         """
         Tracks PiCar-X using Color + Shape/Template Fusion inside a Kalman-predicted
         local ROI gated by maximum physical velocity.
@@ -767,8 +784,12 @@ class FloorplanMapper:
             self.last_heading = tpl_heading
         else:
             dx, dy = x_m - self.prev_xy[0], y_m - self.prev_xy[1]
-            if np.hypot(dx, dy) > 0.03:
-                self.last_heading = float(np.arctan2(dy, dx))
+            if np.hypot(dx, dy) > 0.04:
+                # If reversing, displacement points opposite to the car's front
+                if is_reversing:
+                    self.last_heading = float(np.arctan2(-dy, -dx))
+                else:
+                    self.last_heading = float(np.arctan2(dy, dx))
                 self.prev_xy = (x_m, y_m)
 
         return {"pi_car_1": (x_m, y_m, self.last_heading)}

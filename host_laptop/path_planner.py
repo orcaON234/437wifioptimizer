@@ -1,13 +1,15 @@
 import heapq
+import math
 import numpy as np
 
 
 class ShortestPathPlanner:
     def __init__(self, mapper):
         self.mapper = mapper
+        diag = math.sqrt(2.0)
         self.neighbors = [
             (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
-            (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414),
+            (-1, -1, diag), (-1, 1, diag), (1, -1, diag), (1, 1, diag),
         ]
 
     def astar_meters(self, start_xy: tuple[float, float], goal_xy: tuple[float, float]) -> list[tuple[float, float]]:
@@ -102,19 +104,28 @@ class ShortestPathPlanner:
         self,
         margin_m: float = 0.35,
         include_center: bool = True,
+        start_xy: tuple[float, float] | None = None,
     ) -> list[tuple[float, float]]:
         """
         Generates a compact 4-corner (+ optional center) survey loop inset by margin_m
-        from the floorplan boundary—ideal for small bounded rooms before solving MCLP.
+        from the floorplan boundary, starting at the corner closest to start_xy.
         """
         mx = min(margin_m, self.mapper.width_m * 0.25)
         my = min(margin_m, self.mapper.height_m * 0.25)
-        candidates = [
+        corners = [
             (mx, my),
             (self.mapper.width_m - mx, my),
             (self.mapper.width_m - mx, self.mapper.height_m - my),
             (mx, self.mapper.height_m - my),
         ]
+        if start_xy is not None:
+            nearest_idx = min(
+                range(len(corners)),
+                key=lambda i: math.hypot(corners[i][0] - start_xy[0], corners[i][1] - start_xy[1]),
+            )
+            corners = corners[nearest_idx:] + corners[:nearest_idx]
+
+        candidates = list(corners)
         if include_center:
             candidates.append((self.mapper.width_m * 0.5, self.mapper.height_m * 0.5))
 
