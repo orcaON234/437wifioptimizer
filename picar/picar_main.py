@@ -100,10 +100,8 @@ class PiCarServer:
                         self.handle_manual_drive(drive_cmd, speed)
 
                 elif msg_type == "nav_update":
-                    if data.get("pose") is not None:
-                        self.latest_pose = tuple(data["pose"])
+                    self.latest_pose = tuple(data["pose"]) if data.get("pose") is not None else None
                     self.current_target = tuple(data["target"]) if data.get("target") else None
-                
 
         except websockets.ConnectionClosed:
             pass
@@ -124,6 +122,8 @@ class PiCarServer:
                 if reached:
                     reached_target = list(active_target)
                     self.current_target = None
+                else:
+                    self.nav.stop()
 
             telemetry = json.dumps({
                 "type": "picar_telemetry",

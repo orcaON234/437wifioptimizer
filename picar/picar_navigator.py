@@ -3,7 +3,7 @@ from picarx import Picarx
 
 
 class PiCarNavigator:
-    def __init__(self, drive_speed: int = 35, goal_tolerance_m: float = 0.12):
+    def __init__(self, drive_speed: int = 35, goal_tolerance_m: float = 0.25):
         self.px = Picarx()
         self.speed = drive_speed
         self.tol = goal_tolerance_m
