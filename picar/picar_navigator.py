@@ -43,7 +43,7 @@ class PiCarNavigator:
         desired_heading = math.atan2(ty - cy, tx - cx)
         heading_error = self._wrap_angle(desired_heading - heading)
 
-        steer_deg = max(-30, min(30, -math.degrees(heading_error) * 0.85))
+        steer_deg = max(-30, min(30, math.degrees(heading_error) * 0.85))
 
         # Only reverse for nearby targets sharply behind the car; otherwise turn forward
         if abs(heading_error) > math.radians(130) and dist < 0.70:

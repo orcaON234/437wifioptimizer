@@ -14,7 +14,7 @@ USAGE_ZONE_NAME = "living_room_couch"  # Label for where you placed the iPhone
 
 class PiCarServer:
     def __init__(self):
-        self.nav = PiCarNavigator(drive_speed=35, goal_tolerance_m=0.12)
+        self.nav = PiCarNavigator(drive_speed=35, goal_tolerance_m=0.25)
         self.mode = "manual"
         self.latest_pose = None
         self.current_target = None
@@ -116,12 +116,13 @@ class PiCarServer:
             reached = False
             reached_target = None
 
-            if self.mode == "auto" and self.latest_pose and self.current_target:
-                active_target = self.current_target
-                reached = self.nav.step_toward_waypoint(self.latest_pose, active_target, ultrasonic_cm)
-                if reached:
-                    reached_target = list(active_target)
-                    self.current_target = None
+            if self.mode == "auto":
+                if self.latest_pose and self.current_target:
+                    active_target = self.current_target
+                    reached = self.nav.step_toward_waypoint(self.latest_pose, active_target, ultrasonic_cm)
+                    if reached:
+                        reached_target = list(active_target)
+                        self.current_target = None
                 else:
                     self.nav.stop()
 
