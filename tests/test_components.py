@@ -124,6 +124,7 @@ _install_stub_modules()
 from floorplan_mapper import FloorplanMapper, RoverKalman2D  # noqa: E402
 from path_planner import ShortestPathPlanner  # noqa: E402
 from rssi_heatmap import WifiHeatmapOptimizer  # noqa: E402
+import plot_heatmap  # noqa: E402
 import host_main  # noqa: E402
 import test_cv_boundary  # noqa: E402
 from picar_navigator import PiCarNavigator  # noqa: E402
@@ -504,12 +505,13 @@ class TestPiCarNavigatorAndRssiDaemon(unittest.TestCase):
         nav.px.forward.assert_called_with(35)
         self.assertEqual(nav.last_drive_dir, 1)
 
-        # Target behind (> 100 deg) inside safe room -> reverse instead of U-turning
+        # Target behind (> 105 deg) inside safe room after 0.6s hold -> reverse instead of U-turning
+        nav._last_dir_switch -= 1.0
         self.assertFalse(nav.step_toward_waypoint((1.5, 1.4, 0.0), (0.5, 1.45)))
         nav.px.backward.assert_called_with(35)
         self.assertEqual(nav.last_drive_dir, -1)
 
-        # Hysteresis: when already reversing, stays in reverse at 90 deg (> 80 deg)
+        # Hysteresis: when already reversing, stays in reverse at 90 deg (> 75 deg)
         nav.px.backward.reset_mock()
         self.assertFalse(nav.step_toward_waypoint((1.5, 1.4, 0.0), (1.5, 2.2)))
         nav.px.backward.assert_called_with(35)
@@ -521,6 +523,8 @@ class TestPiCarNavigatorAndRssiDaemon(unittest.TestCase):
         self.assertTrue(default_nav.step_toward_waypoint((1.0, 1.0, 0.0), (1.30, 1.0)))
 
         # Boundary guardrail: heading into left edge reverses back into room instead of crossing boundary
+        nav._last_dir_switch -= 1.0
+        nav._recover_until = 0.0
         nav.px.backward.reset_mock()
         self.assertFalse(nav.step_toward_waypoint((0.10, 1.4, math.pi), (-0.30, 1.4)))
         nav.px.backward.assert_called_with(35)
@@ -699,13 +703,51 @@ class TestAndroidPythonProtocolIntegration(unittest.TestCase):
 
             # Simulate reaching the optimal spot (active_path emptied by waypoint_reached)
             orch.active_path = []
-            run_coro(orch.step_navigation_tick())
+            with (
+                patch.object(plot_heatmap.cv2, "imshow") as mock_imshow,
+                patch.object(plot_heatmap.cv2, "waitKey", return_value=27),
+                patch.object(plot_heatmap.cv2, "destroyWindow"),
+            ):
+                run_coro(orch.step_navigation_tick())
 
             self.assertEqual(orch.phase, "completed")
             self.assertTrue(orch.should_terminate)
+            self.assertIsNotNone(orch.last_heatmap_path)
+            self.assertTrue(Path(orch.last_heatmap_path).is_file())
+            mock_imshow.assert_called_once()
             msg_types = [p.get("type") for p in sent_payloads]
             self.assertIn("emergency_stop", msg_types)
             self.assertIn("set_mode", msg_types)
+
+    def test_post_run_heatmap_single_zone_marks_best_mclp(self):
+        """Verifies plot_heatmap renders a 2D PNG, marks #1 MCLP spot even for single-zone logs, and displays onscreen."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "heatmap_log.csv"
+            out_png = Path(tmpdir) / "heatmap.png"
+            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["sample_id", "timestamp", "phase", "x_m", "y_m", "heading_rad", "in_boundary", "zone", "rssi_dbm"])
+                w.writerow([1, 100.0, "surveying", 0.4, 0.4, 0.0, "True", "home_router", -42.0])
+                w.writerow([2, 101.0, "surveying", 2.5, 2.3, 0.0, "True", "home_router", -68.0])
+
+            with (
+                patch.object(plot_heatmap.cv2, "imshow") as mock_imshow,
+                patch.object(plot_heatmap.cv2, "waitKey", return_value=32),
+                patch.object(plot_heatmap.cv2, "destroyWindow"),
+            ):
+                saved_path, placements = plot_heatmap.generate_post_run_heatmap(
+                    csv_path=csv_path,
+                    output_path=out_png,
+                    width_m=3.0,
+                    height_m=2.8,
+                    show=True,
+                )
+
+            self.assertTrue(saved_path.is_file())
+            self.assertGreater(saved_path.stat().st_size, 1000)
+            self.assertGreaterEqual(len(placements), 1)
+            self.assertEqual(placements[0]["rank"], 1)
+            mock_imshow.assert_called_once()
 
     def test_emergency_stop_pauses_survey_and_g_resumes(self):
         """Verifies Emergency Stop pauses survey for manual recovery and G resumes remaining waypoints."""

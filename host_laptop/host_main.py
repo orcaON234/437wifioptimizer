@@ -3,6 +3,7 @@ import csv
 import json
 import os
 import time
+from pathlib import Path
 import cv2
 import numpy as np
 import websockets
@@ -10,6 +11,7 @@ import websockets
 from floorplan_mapper import FloorplanMapper
 from rssi_heatmap import WifiHeatmapOptimizer
 from path_planner import ShortestPathPlanner
+from plot_heatmap import generate_post_run_heatmap
 
 PC_HOST = "0.0.0.0"
 PC_PORT = 8765
@@ -22,10 +24,12 @@ HEATMAP_LOG_CSV = "heatmap_log.csv"
 
 
 class HostOrchestrator:
-    def __init__(self, heatmap_log_path: str = HEATMAP_LOG_CSV):
+    def __init__(self, heatmap_log_path: str = HEATMAP_LOG_CSV, show_heatmap_on_exit: bool = True):
         self.mapper = FloorplanMapper(ROOM_WIDTH_M, ROOM_HEIGHT_M, grid_res_m=0.10)
         self.optimizer = WifiHeatmapOptimizer(self.mapper, idw_power=2.0)
         self.planner = ShortestPathPlanner(self.mapper)
+        self.show_heatmap_on_exit = show_heatmap_on_exit
+        self.last_heatmap_path = None
 
         self.latest_frame = None
         self.latest_poses = {}
@@ -254,6 +258,28 @@ class HostOrchestrator:
             cv2.imwrite(fname, self.latest_frame)
             print(f"Saved final frame to {fname}")
         print(reason)
+
+        heatmap_out = Path(self.heatmap_log_path).parent / "snapshots" / f"heatmap_2d_{int(time.time())}.png"
+        try:
+            if self.show_heatmap_on_exit:
+                try:
+                    cv2.destroyWindow(WINDOW_NAME)
+                except Exception:
+                    pass
+            out_path, _ = generate_post_run_heatmap(
+                csv_path=self.heatmap_log_path,
+                output_path=heatmap_out,
+                width_m=self.mapper.width_m,
+                height_m=self.mapper.height_m,
+                placements=self.top_placements or None,
+                show=self.show_heatmap_on_exit,
+                wait_ms=0,
+            )
+            self.last_heatmap_path = str(out_path)
+            print(f"Saved 2D heatmap plot to {out_path}")
+        except Exception as exc:
+            print(f"Skipped 2D heatmap plot: {exc}")
+
         self.should_terminate = True
 
     async def _begin_drive_to_optimal(self, pose: tuple[float, float, float]):

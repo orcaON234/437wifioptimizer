@@ -5,6 +5,7 @@ import csv
 import math
 from pathlib import Path
 
+import cv2
 import matplotlib
 import numpy as np
 
@@ -70,11 +71,17 @@ def load_survey(csv_path: Path, grid: SurveyGrid) -> WifiHeatmapOptimizer:
     return optimizer
 
 
-def export_heatmap(optimizer: WifiHeatmapOptimizer, output: Path, synthetic: bool) -> None:
+def export_heatmap(
+    optimizer: WifiHeatmapOptimizer,
+    output: Path,
+    synthetic: bool = False,
+    placements: list[dict] | None = None,
+) -> list[dict]:
     grid = optimizer.mapper
     heatmaps = optimizer.compute_idw_heatmaps()
     fixed_router = set(heatmaps) == {"home_router"}
-    placements = [] if fixed_router else optimizer.rank_top_locations(top_k=3)
+    if placements is None:
+        placements = optimizer.rank_top_locations(top_k=3)
     values = [dbm for sample in optimizer.samples for dbm in sample["rssi"].values()]
     vmin, vmax = min(values), max(values)
     if vmin == vmax:
@@ -82,39 +89,121 @@ def export_heatmap(optimizer: WifiHeatmapOptimizer, output: Path, synthetic: boo
     cols = min(len(heatmaps), 3)
     rows = math.ceil(len(heatmaps) / cols)
 
-    fig, axes = plt.subplots(rows, cols, squeeze=False, figsize=(4 * cols + 1, 3.8 * rows + 1),
+    fig, axes = plt.subplots(rows, cols, squeeze=False, figsize=(5 * cols + 1.5, 4.4 * rows + 1.2),
                              layout="constrained")
     try:
+        image = None
         for ax, (zone, heatmap) in zip(axes.flat, heatmaps.items()):
             image = ax.imshow(
                 heatmap, extent=(0, grid.cols * grid.res, grid.rows * grid.res, 0),
                 origin="upper", cmap="viridis", vmin=vmin, vmax=vmax,
             )
             points = [(s["x"], s["y"]) for s in optimizer.samples if zone in s["rssi"]]
-            ax.scatter(*zip(*points), s=15, facecolors="white", edgecolors="#222", zorder=2)
+            if points:
+                ax.scatter(*zip(*points), s=18, facecolors="white", edgecolors="#222", zorder=2)
             for spot in placements:
-                ax.annotate(
-                    str(spot["rank"]), (spot["x_m"], spot["y_m"]), ha="center", va="center",
-                    bbox={"boxstyle": "circle,pad=0.25", "fc": "#ffd166", "ec": "#222"},
-                )
+                is_best = spot.get("rank") == 1
+                if is_best:
+                    ax.scatter(
+                        [spot["x_m"]], [spot["y_m"]],
+                        marker="*", s=260, c="#ffbe0b", edgecolors="#111", linewidths=1.2, zorder=4,
+                    )
+                    ha_align = (
+                        "right" if spot["x_m"] > grid.width_m * 0.72
+                        else ("left" if spot["x_m"] < grid.width_m * 0.28 else "center")
+                    )
+                    ax.annotate(
+                        f"#1 ({spot.get('mclp_coverage_pct', 0.0):.1f}% MCLP)",
+                        (spot["x_m"], spot["y_m"]),
+                        xytext=(0, 12),
+                        textcoords="offset points",
+                        ha=ha_align,
+                        va="bottom",
+                        fontsize=9,
+                        fontweight="bold",
+                        bbox={"boxstyle": "round,pad=0.25", "fc": "#ffd166", "ec": "#111", "lw": 1.2},
+                        zorder=5,
+                    )
+                else:
+                    ax.annotate(
+                        f"#{spot['rank']}", (spot["x_m"], spot["y_m"]), ha="center", va="center",
+                        fontsize=8,
+                        bbox={"boxstyle": "circle,pad=0.22", "fc": "#e0e0e0", "ec": "#222"},
+                        zorder=3,
+                    )
             position = "Rover" if fixed_router else "Router"
-            ax.set(title="Connected home router" if fixed_router else zone,
+            ax.set(title="Connected home router (2D Heatmap)" if fixed_router else zone,
                    xlabel=f"{position} x (m)", ylabel=f"{position} y (m)",
                    xlim=(0, grid.width_m), ylim=(grid.height_m, 0))
         for ax in list(axes.flat)[len(heatmaps):]:
             ax.remove()
-        fig.colorbar(image, ax=fig.axes, label="Estimated RSSI (dBm)", shrink=0.85)
-        title = "Fixed-router Wi-Fi coverage" if fixed_router else "Wi-Fi coverage by receiver zone"
+        if image is not None:
+            fig.colorbar(image, ax=fig.axes, label="Estimated RSSI (dBm)", shrink=0.85)
+        title = "Wi-Fi 2D Heatmap & Best MCLP Spot"
         if synthetic:
             title += " — synthetic data"
-        subtitle = ("White dots: in-bound survey samples\n"
-                    "IDW estimates between samples; no relocation test" if fixed_router else
-                    "White dots: samples   •   Numbered markers: ranked candidates\n"
-                    "Room boundary only; obstacle layout unavailable in CSV")
+        best = placements[0] if placements else None
+        best_line = (
+            f"#1 Best MCLP: ({best['x_m']:.2f}, {best['y_m']:.2f}) m | "
+            f"Cov={best.get('mclp_coverage_pct', 0.0):.1f}% | Mean={best.get('mean_dbm', 0.0):.1f} dBm\n"
+            if best else ""
+        )
+        subtitle = best_line + "White dots: samples   •   Star #1: best MCLP probability placement"
         fig.suptitle(title + "\n" + subtitle)
+        output.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(output, dpi=160, format="png")
     finally:
         plt.close(fig)
+    return placements
+
+
+def show_heatmap_window(
+    image_path: Path,
+    window_name: str = "Wi-Fi 2D Heatmap & Best MCLP",
+    wait_ms: int = 0,
+) -> bool:
+    """Displays the rendered 2D heatmap PNG onscreen using OpenCV until closed or key pressed."""
+    img = cv2.imread(str(image_path))
+    if img is None:
+        return False
+    try:
+        cv2.imshow(window_name, img)
+        if wait_ms > 0:
+            cv2.waitKey(wait_ms)
+        else:
+            while True:
+                if cv2.waitKey(50) != -1:
+                    break
+                if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+            try:
+                cv2.destroyWindow(window_name)
+            except Exception:
+                pass
+        return True
+    except Exception:
+        return False
+
+
+def generate_post_run_heatmap(
+    csv_path: Path | str,
+    output_path: Path | str = Path("snapshots/wifi_heatmap_latest.png"),
+    width_m: float = 3.0,
+    height_m: float = 2.8,
+    placements: list[dict] | None = None,
+    show: bool = True,
+    wait_ms: int = 0,
+    synthetic: bool = False,
+) -> tuple[Path, list[dict]]:
+    """Builds the 2D heatmap PNG from heatmap_log.csv, marks #1 MCLP spot, and shows it onscreen."""
+    csv_p = Path(csv_path)
+    out_p = Path(output_path)
+    grid = SurveyGrid(width_m, height_m)
+    optimizer = load_survey(csv_p, grid)
+    ranked = export_heatmap(optimizer, out_p, synthetic=synthetic, placements=placements)
+    if show:
+        show_heatmap_window(out_p, wait_ms=wait_ms)
+    return out_p, ranked
 
 
 def export_trajectory(csv_path: Path, grid: SurveyGrid, output: Path, synthetic: bool) -> None:
@@ -174,6 +263,7 @@ def main() -> None:
     parser.add_argument("--height", type=float, default=2.8, help="Calibrated room height in meters")
     parser.add_argument("--synthetic", action="store_true", help="Label the plot as synthetic data")
     parser.add_argument("--trajectory-output", type=Path, help="Optional trajectory PNG")
+    parser.add_argument("--no-show", action="store_true", help="Save PNG without opening onscreen window")
     args = parser.parse_args()
 
     if any(not math.isfinite(dim) or dim < SurveyGrid.res for dim in (args.width, args.height)):
@@ -186,7 +276,14 @@ def main() -> None:
 
     try:
         grid = SurveyGrid(args.width, args.height)
-        export_heatmap(load_survey(args.csv, grid), args.output, args.synthetic)
+        generate_post_run_heatmap(
+            args.csv,
+            output_path=args.output,
+            width_m=args.width,
+            height_m=args.height,
+            show=not args.no_show,
+            synthetic=args.synthetic,
+        )
         if args.trajectory_output:
             export_trajectory(args.csv, grid, args.trajectory_output, args.synthetic)
     except (OSError, ValueError, csv.Error) as exc:
