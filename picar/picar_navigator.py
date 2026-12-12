@@ -6,7 +6,7 @@ class PiCarNavigator:
     def __init__(
         self,
         drive_speed: int = 35,
-        goal_tolerance_m: float = 0.25,
+        goal_tolerance_m: float = 0.35,
         room_width_m: float = 3.0,
         room_height_m: float = 2.8,
         boundary_margin_m: float = 0.20,

@@ -14,7 +14,7 @@ USAGE_ZONE_NAME = "living_room_couch"  # Label for where you placed the iPhone
 
 class PiCarServer:
     def __init__(self):
-        self.nav = PiCarNavigator(drive_speed=35, goal_tolerance_m=0.25)
+        self.nav = PiCarNavigator(drive_speed=35, goal_tolerance_m=0.35)
         self.mode = "manual"
         self.latest_pose = None
         self.current_target = None

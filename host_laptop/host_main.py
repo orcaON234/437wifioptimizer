@@ -34,7 +34,8 @@ class HostOrchestrator:
         self.latest_drive_dir = 0
         self.last_rssi_time = 0.0
         self.in_boundary = None
-        self.phase = "idle"  # "idle" | "surveying" | "navigating_to_optimal" | "completed"
+        self.phase = "idle"  # "idle" | "surveying" | "paused" | "navigating_to_optimal" | "completed"
+        self.paused_from_phase = None
         self.survey_waypoints = []
         self.active_path = []
         self.top_placements = []
@@ -97,7 +98,10 @@ class HostOrchestrator:
             ])
 
     def _update_boundary_state(self, pose: tuple[float, float, float] | None):
-        new_state = self.mapper.is_in_boundary(pose[0], pose[1]) if pose is not None else None
+        if pose is None:
+            self.in_boundary = None
+            return
+        new_state = self.mapper.is_in_boundary(pose[0], pose[1])
         if new_state != self.in_boundary:
             if new_state is False:
                 print(f"WARNING: Rover left calibrated boundary at ({pose[0]:.2f}, {pose[1]:.2f}) m")
@@ -185,8 +189,9 @@ class HostOrchestrator:
             self.survey_waypoints = self.planner.generate_survey_waypoints(spacing_m=0.60)
         else:
             self.survey_waypoints = self.planner.generate_corner_survey_waypoints(
-                margin_m=0.45, include_center=True, start_xy=start_xy
+                margin_m=0.35, include_center=True, start_xy=start_xy
             )
+        self.paused_from_phase = None
         self.active_path = []
         self.top_placements = []
         self.optimal_spot = None
@@ -201,6 +206,43 @@ class HostOrchestrator:
             print("WARNING: PiCar pose is None (template similarity below threshold or car out of view).")
         if self.picar_ws is None:
             print(f"WARNING: PiCar not connected at {PICAR_WS_URI} — car will not move until connected.")
+
+    async def _pause_survey(self, reason: str = "EMERGENCY STOP — survey paused. Drive car in bounds and press G to resume."):
+        if self.phase in ("surveying", "navigating_to_optimal"):
+            self.paused_from_phase = self.phase
+            self.phase = "paused"
+        self.active_path = []
+        self.waypoint_started_at = 0.0
+        self.dwell_until = 0.0
+        await self.send_picar({"type": "emergency_stop"})
+        if self.phase == "paused":
+            print(f"{reason} (remaining waypoints: {len(self.survey_waypoints)})")
+        else:
+            print("EMERGENCY STOP triggered")
+
+    async def _resume_or_start_survey(self, mode: str = "corners"):
+        if self.phase == "paused" and self.paused_from_phase is not None:
+            resumed_phase = self.paused_from_phase
+            self.paused_from_phase = None
+            self.active_path = []
+            self.waypoint_started_at = 0.0
+            self.dwell_until = 0.0
+            self.phase = resumed_phase
+
+            if resumed_phase == "navigating_to_optimal" and self.optimal_spot is not None:
+                pose = self.latest_poses.get("pi_car_1")
+                goal = (self.optimal_spot["x_m"], self.optimal_spot["y_m"])
+                self.active_path = (
+                    self._plan_leg((pose[0], pose[1]), goal) or [goal]
+                    if pose is not None
+                    else [goal]
+                )
+
+            await self.send_picar({"type": "set_mode", "mode": "auto"})
+            print(f"Resumed survey ({resumed_phase}) with {len(self.survey_waypoints)} remaining waypoints.")
+            return
+
+        await self._start_survey(mode=mode)
 
     async def _stop_and_terminate(self, reason: str):
         self.phase = "completed"
@@ -317,18 +359,13 @@ class HostOrchestrator:
                     print(f"Saved {fname}")
 
                 elif action == "start_survey":
-                    await self._start_survey()
+                    await self._resume_or_start_survey()
 
                 elif action == "pause_survey":
-                    self.phase = "idle"
-                    await self.send_picar({"type": "set_mode", "mode": "manual"})
-                    print("Survey paused")
+                    await self._pause_survey("Survey paused — drive car manually and press G to resume.")
 
                 elif action == "emergency_stop":
-                    self.phase = "idle"
-                    self.active_path = []
-                    await self.send_picar({"type": "emergency_stop"})
-                    print("EMERGENCY STOP triggered")
+                    await self._pause_survey("EMERGENCY STOP — survey paused. Move car in bounds and press G to resume.")
 
                 elif "rssi_dbm" in data:
                     self._ingest_rssi(data["rssi_dbm"])
@@ -484,11 +521,9 @@ class HostOrchestrator:
                         self.mapper.set_template(crop)
                         print(f"Updated car template from live ROI: {rw}x{rh}")
                 elif key in (ord("g"), ord("G")):
-                    await self._start_survey(mode="corners")
+                    await self._resume_or_start_survey(mode="corners")
                 elif key == ord(" "):
-                    self.phase = "idle"
-                    self.active_path = []
-                    await self.send_picar({"type": "emergency_stop"})
+                    await self._pause_survey("EMERGENCY STOP — survey paused. Use WASD/phone to put car in bounds, then press G to resume.")
                 elif key == ord("w"):
                     await self.send_picar({"type": "forward"})
                 elif key == ord("s"):
