@@ -102,7 +102,7 @@ class ShortestPathPlanner:
 
     def generate_corner_survey_waypoints(
         self,
-        margin_m: float = 0.35,
+        margin_m: float = 0.45,
         include_center: bool = True,
         start_xy: tuple[float, float] | None = None,
     ) -> list[tuple[float, float]]:

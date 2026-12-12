@@ -347,18 +347,26 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
 
     def test_corner_survey_waypoints_four_corners_plus_center(self):
         mapper = FloorplanMapper(3.0, 2.8, grid_res_m=0.10)
+        # Default margin_m=0.45 gives 0.45 m wall clearance in unblocked grid
+        planner = ShortestPathPlanner(mapper)
+        default_wps = planner.generate_corner_survey_waypoints(include_center=False)
+        expected = [(0.45, 0.45), (2.55, 0.45), (2.55, 2.35), (0.45, 2.35)]
+        self.assertEqual(len(default_wps), len(expected))
+        for (ax, ay), (ex, ey) in zip(default_wps, expected):
+            self.assertAlmostEqual(ax, ex, places=6)
+            self.assertAlmostEqual(ay, ey, places=6)
+
         # Block bottom-right corner with furniture
         mapper.register_obstacle_box(2.4, 2.2, 3.0, 2.8, label="couch", inflate_m=0.0)
-        planner = ShortestPathPlanner(mapper)
-        wps = planner.generate_corner_survey_waypoints(margin_m=0.35, include_center=True)
+        wps = planner.generate_corner_survey_waypoints(margin_m=0.45, include_center=True)
         self.assertEqual(len(wps), 5)
         for x, y in wps:
             r, c = mapper.meters_to_grid(x, y)
             self.assertEqual(mapper.occupancy_grid[r, c], 0)
 
-        # Ordering from start_xy starts at nearest corner (bottom-right-ish edge)
+        # Ordering from start_xy starts at nearest corner (top-right-ish edge)
         wps_near_tr = planner.generate_corner_survey_waypoints(
-            margin_m=0.35, include_center=True, start_xy=(2.9, 0.4)
+            margin_m=0.45, include_center=True, start_xy=(2.9, 0.4)
         )
         self.assertEqual(len(wps_near_tr), 5)
         self.assertGreater(wps_near_tr[0][0], 2.0)
@@ -397,9 +405,10 @@ class TestFloorplanAndPathPlanner(unittest.TestCase):
         # Moving -X while reversing must preserve forward heading near 0, not ~pi
         self.assertLess(abs(poses_rev["pi_car_1"][2]), math.pi / 4)
 
-        # Verify HostOrchestrator._plan_leg trims redundant start cell
+        # Verify HostOrchestrator._plan_leg trims redundant start cell & has 30s timeout
         with tempfile.TemporaryDirectory() as tmpdir:
             orch = host_main.HostOrchestrator(heatmap_log_path=str(Path(tmpdir) / "test.csv"))
+            self.assertEqual(orch.waypoint_timeout_s, 30.0)
             orch.mapper = FloorplanMapper(3.0, 2.8, grid_res_m=0.10)
             orch.planner = ShortestPathPlanner(orch.mapper)
             leg = orch._plan_leg((0.35, 0.35), (2.5, 0.35))
@@ -489,20 +498,26 @@ class TestPiCarNavigatorAndRssiDaemon(unittest.TestCase):
         nav.px.stop.assert_called_once()
         self.assertEqual(nav.last_drive_dir, 0)
 
-        # Clear path ahead -> forward
+        # Clear path ahead inside safe room -> forward
         nav.px.ultrasonic.read.return_value = 120.0
-        self.assertFalse(nav.step_toward_waypoint((0.0, 0.0, 0.0), (1.0, 0.2)))
+        self.assertFalse(nav.step_toward_waypoint((1.5, 1.4, 0.0), (2.4, 1.6)))
         nav.px.forward.assert_called_with(35)
         self.assertEqual(nav.last_drive_dir, 1)
 
-        # Far target behind (>= 0.70m) -> turns forward instead of reversing
-        nav.px.forward.reset_mock()
-        self.assertFalse(nav.step_toward_waypoint((0.0, 0.0, 0.0), (-1.0, 0.1)))
-        nav.px.forward.assert_called_with(35)
-        self.assertEqual(nav.last_drive_dir, 1)
+        # Target behind (> 100 deg) inside safe room -> reverse instead of U-turning
+        self.assertFalse(nav.step_toward_waypoint((1.5, 1.4, 0.0), (0.5, 1.45)))
+        nav.px.backward.assert_called_with(35)
+        self.assertEqual(nav.last_drive_dir, -1)
 
-        # Close target directly behind (< 0.70m and > 130 deg) -> backward
-        self.assertFalse(nav.step_toward_waypoint((0.0, 0.0, 0.0), (-0.4, 0.05)))
+        # Hysteresis: when already reversing, stays in reverse at 90 deg (> 80 deg)
+        nav.px.backward.reset_mock()
+        self.assertFalse(nav.step_toward_waypoint((1.5, 1.4, 0.0), (1.5, 2.2)))
+        nav.px.backward.assert_called_with(35)
+        self.assertEqual(nav.last_drive_dir, -1)
+
+        # Boundary guardrail: heading into left edge reverses back into room instead of crossing boundary
+        nav.px.backward.reset_mock()
+        self.assertFalse(nav.step_toward_waypoint((0.10, 1.4, math.pi), (-0.30, 1.4)))
         nav.px.backward.assert_called_with(35)
         self.assertEqual(nav.last_drive_dir, -1)
 

@@ -41,7 +41,7 @@ class HostOrchestrator:
         self.optimal_spot = None
         self.dwell_until = 0.0
         self.waypoint_started_at = 0.0
-        self.waypoint_timeout_s = 15.0
+        self.waypoint_timeout_s = 30.0
         self.picar_ws = None
         self.should_terminate = False
         self.heatmap_log_path = heatmap_log_path
@@ -185,7 +185,7 @@ class HostOrchestrator:
             self.survey_waypoints = self.planner.generate_survey_waypoints(spacing_m=0.60)
         else:
             self.survey_waypoints = self.planner.generate_corner_survey_waypoints(
-                margin_m=0.35, include_center=True, start_xy=start_xy
+                margin_m=0.45, include_center=True, start_xy=start_xy
             )
         self.active_path = []
         self.top_placements = []
