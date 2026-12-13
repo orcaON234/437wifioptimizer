@@ -505,13 +505,16 @@ class TestPiCarNavigatorAndRssiDaemon(unittest.TestCase):
         nav.px.forward.assert_called_with(35)
         self.assertEqual(nav.last_drive_dir, 1)
 
-        # Target behind (> 105 deg) inside safe room after 0.6s hold -> reverse instead of U-turning
+        # Target behind (> 115 deg) inside safe room pauses 0.35s then reverses
         nav._last_dir_switch -= 1.0
+        self.assertFalse(nav.step_toward_waypoint((1.5, 1.4, 0.0), (0.5, 1.45)))
+        nav.px.stop.assert_called()
+        nav._pause_until = 0.0
         self.assertFalse(nav.step_toward_waypoint((1.5, 1.4, 0.0), (0.5, 1.45)))
         nav.px.backward.assert_called_with(35)
         self.assertEqual(nav.last_drive_dir, -1)
 
-        # Hysteresis: when already reversing, stays in reverse at 90 deg (> 75 deg)
+        # Hysteresis: when already reversing, stays in reverse at 90 deg (> 85 deg)
         nav.px.backward.reset_mock()
         self.assertFalse(nav.step_toward_waypoint((1.5, 1.4, 0.0), (1.5, 2.2)))
         nav.px.backward.assert_called_with(35)
@@ -524,7 +527,7 @@ class TestPiCarNavigatorAndRssiDaemon(unittest.TestCase):
 
         # Boundary guardrail: heading into left edge reverses back into room instead of crossing boundary
         nav._last_dir_switch -= 1.0
-        nav._recover_until = 0.0
+        nav._pause_until = 0.0
         nav.px.backward.reset_mock()
         self.assertFalse(nav.step_toward_waypoint((0.10, 1.4, math.pi), (-0.30, 1.4)))
         nav.px.backward.assert_called_with(35)

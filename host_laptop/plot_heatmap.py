@@ -94,9 +94,11 @@ def export_heatmap(
     try:
         image = None
         for ax, (zone, heatmap) in zip(axes.flat, heatmaps.items()):
+            # Flip display scale (vmin <-> vmax) while keeping identical viridis color distribution
+            display_heatmap = (vmin + vmax) - heatmap
             image = ax.imshow(
-                heatmap, extent=(0, grid.cols * grid.res, grid.rows * grid.res, 0),
-                origin="upper", cmap="viridis", vmin=vmin, vmax=vmax,
+                display_heatmap, extent=(0, grid.cols * grid.res, grid.rows * grid.res, 0),
+                origin="upper", cmap="viridis_r", vmin=vmin, vmax=vmax,
             )
             points = [(s["x"], s["y"]) for s in optimizer.samples if zone in s["rssi"]]
             if points:
@@ -138,7 +140,8 @@ def export_heatmap(
         for ax in list(axes.flat)[len(heatmaps):]:
             ax.remove()
         if image is not None:
-            fig.colorbar(image, ax=fig.axes, label="Estimated RSSI (dBm)", shrink=0.85)
+            cbar = fig.colorbar(image, ax=fig.axes, label="Estimated RSSI (dBm)", shrink=0.85)
+            cbar.ax.invert_yaxis()
         title = "Wi-Fi 2D Heatmap & Best MCLP Spot"
         if synthetic:
             title += " — synthetic data"
